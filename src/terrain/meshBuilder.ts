@@ -1,12 +1,27 @@
 /**
  * Builds crack-free chunk BufferGeometry with exact diagonal split matching HeightSampler,
- * downward edge skirts for LOD seams, and baked-AO vertex colors.
+ * neighbor-continuous DEM & normal/AO evaluation, LOD edge stitching, half-texel UV inset,
+ * and decoupled downward safety-net skirts.
  */
 
 import * as THREE from 'three';
 import type { DemTile } from '../data/types';
-import { sampleDemBilinear } from '../data/elevation';
+import { sampleDemContinuous, type DemNeighborLookup } from '../data/elevation';
+import { lerp } from '../core/math';
 import type { TerrainGridSource } from './heightSampler';
+
+export interface EdgeNeighborSegments {
+  north?: number;
+  south?: number;
+  west?: number;
+  east?: number;
+}
+
+export interface ChunkBuildOptions {
+  getNeighborDem?: DemNeighborLookup;
+  edgeSegments?: EdgeNeighborSegments;
+  satTexSize?: number;
+}
 
 export interface ChunkMeshResult {
   geometry: THREE.BufferGeometry;
@@ -26,37 +41,97 @@ export function buildChunkGeometry(
   reliefScale: number,
   baseElevation: number,
   riverCarveFn?: (wx: number, wz: number) => number,
+  options?: ChunkBuildOptions,
 ): ChunkMeshResult {
   const stride = segments + 1;
+  const extStride = segments + 3;
   const gridCount = stride * stride;
   const heights = new Float32Array(gridCount);
-
-  let minY = Infinity;
-  let maxY = -Infinity;
+  const extHeights = new Float32Array(extStride * extStride);
 
   const cellSize = sizeM / segments;
+  const getNeighborDem = options?.getNeighborDem;
 
-  for (let iz = 0; iz <= segments; iz++) {
+  const sampleFinalHeight = (ix: number, iz: number): number => {
+    const u = ix / segments;
     const v = iz / segments;
-    const wz = minZ + iz * cellSize;
-    for (let ix = 0; ix <= segments; ix++) {
-      const u = ix / segments;
+    const rawH = sampleDemContinuous(dem, u, v, getNeighborDem);
+    let h = baseElevation + (rawH - baseElevation) * reliefScale;
+    if (riverCarveFn) {
       const wx = minX + ix * cellSize;
-      const rawH = sampleDemBilinear(dem, u, v);
-      let h = baseElevation + (rawH - baseElevation) * reliefScale;
-      if (riverCarveFn) h -= riverCarveFn(wx, wz);
-      heights[iz * stride + ix] = h;
-      if (h < minY) minY = h;
-      if (h > maxY) maxY = h;
+      const wz = minZ + iz * cellSize;
+      h -= riverCarveFn(wx, wz);
+    }
+    return h;
+  };
+
+  // Sample extended (segments + 3) x (segments + 3) height ring so border normals & AO match neighbors
+  for (let iz = -1; iz <= segments + 1; iz++) {
+    for (let ix = -1; ix <= segments + 1; ix++) {
+      const h = sampleFinalHeight(ix, iz);
+      extHeights[(iz + 1) * extStride + (ix + 1)] = h;
+      if (ix >= 0 && ix <= segments && iz >= 0 && iz <= segments) {
+        heights[iz * stride + ix] = h;
+      }
     }
   }
 
-  // Skirt vertices around all 4 edges (4 * stride extra vertices)
-  const skirtCount = stride * 4;
+  // Stitch edges when adjacent neighbor has coarser LOD so zero T-junction cracks occur
+  const edgeSegments = options?.edgeSegments;
+  const stitchEdge = (
+    neighborSeg: number | undefined,
+    coordFn: (i: number) => [number, number],
+  ) => {
+    if (
+      neighborSeg === undefined ||
+      neighborSeg <= 0 ||
+      neighborSeg >= segments ||
+      segments % neighborSeg !== 0
+    ) {
+      return;
+    }
+    const step = segments / neighborSeg;
+    for (let i = 0; i <= segments; i++) {
+      if (i % step === 0) continue;
+      const i0 = Math.floor(i / step) * step;
+      const i1 = i0 + step;
+      const t = (i - i0) / step;
+      const [x0, z0] = coordFn(i0);
+      const [x1, z1] = coordFn(i1);
+      const [xi, zi] = coordFn(i);
+      const h = lerp(heights[z0 * stride + x0], heights[z1 * stride + x1], t);
+      heights[zi * stride + xi] = h;
+      extHeights[(zi + 1) * extStride + (xi + 1)] = h;
+    }
+  };
+
+  if (edgeSegments) {
+    stitchEdge(edgeSegments.north, (i) => [i, 0]);
+    stitchEdge(edgeSegments.south, (i) => [i, segments]);
+    stitchEdge(edgeSegments.west, (i) => [0, i]);
+    stitchEdge(edgeSegments.east, (i) => [segments, i]);
+  }
+
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < gridCount; i++) {
+    const h = heights[i];
+    if (h < minY) minY = h;
+    if (h > maxY) maxY = h;
+  }
+
+  // Decoupled skirt vertices (top + bottom row per edge) so skirt normals never pollute surface normals
+  const skirtCount = stride * 8;
   const totalVerts = gridCount + skirtCount;
   const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
   const uvs = new Float32Array(totalVerts * 2);
   const colors = new Float32Array(totalVerts * 3);
+
+  // Half-texel UV inset prevents edge texel bleed and affine overshoot at tile borders
+  const texSize = Math.max(16, options?.satTexSize ?? 256);
+  const uvInset = 0.5 / texSize;
+  const uvSpan = 1 - 1 / texSize;
 
   // Main surface grid
   for (let iz = 0; iz <= segments; iz++) {
@@ -73,14 +148,24 @@ export function buildChunkGeometry(
       positions[idx * 3 + 2] = wz;
 
       // Esri row 0 = north (minZ); flipY=true maps uv.y=1 to row 0
-      uvs[idx * 2] = u;
-      uvs[idx * 2 + 1] = 1 - v;
+      uvs[idx * 2] = uvInset + u * uvSpan;
+      uvs[idx * 2 + 1] = uvInset + (1 - v) * uvSpan;
 
-      // Baked-looking vertex AO from local concavity & gentle slope shading
-      const hL = heights[iz * stride + Math.max(0, ix - 1)];
-      const hR = heights[iz * stride + Math.min(segments, ix + 1)];
-      const hU = heights[Math.max(0, iz - 1) * stride + ix];
-      const hD = heights[Math.min(segments, iz + 1) * stride + ix];
+      // Neighbor-continuous vertex AO and analytic central-difference normals
+      const extIdx = (iz + 1) * extStride + (ix + 1);
+      const hL = extHeights[extIdx - 1];
+      const hR = extHeights[extIdx + 1];
+      const hU = extHeights[extIdx - extStride];
+      const hD = extHeights[extIdx + extStride];
+
+      const nx = hL - hR;
+      const ny = 2 * cellSize;
+      const nz = hU - hD;
+      const invLen = 1 / Math.max(1e-6, Math.hypot(nx, ny, nz));
+      normals[idx * 3] = nx * invLen;
+      normals[idx * 3 + 1] = ny * invLen;
+      normals[idx * 3 + 2] = nz * invLen;
+
       const avg = (hL + hR + hU + hD) * 0.25;
       const concavity = Math.max(-1, Math.min(1, (h - avg) / Math.max(4, cellSize * 0.35)));
       const ao = Math.max(0.68, Math.min(1.04, 0.94 + concavity * 0.24));
@@ -113,31 +198,49 @@ export function buildChunkGeometry(
     }
   }
 
-  // Build 4 downward edge skirts to hide cracks between adjacent chunks or LOD levels
+  // Build 4 decoupled downward safety-net edge skirts (own top & bottom vertices)
   let skirtCursor = gridCount;
   const addSkirtEdge = (
     topIndexFn: (i: number) => number,
     flipWinding: boolean,
   ) => {
-    const startVert = skirtCursor;
+    const topStart = skirtCursor;
     for (let i = 0; i < stride; i++) {
-      const top = topIndexFn(i);
+      const src = topIndexFn(i);
       const sv = skirtCursor++;
-      positions[sv * 3] = positions[top * 3];
-      positions[sv * 3 + 1] = positions[top * 3 + 1] - skirtDepthM;
-      positions[sv * 3 + 2] = positions[top * 3 + 2];
-      uvs[sv * 2] = uvs[top * 2];
-      uvs[sv * 2 + 1] = uvs[top * 2 + 1];
-      // Darken bottom of skirt slightly for natural seam shading
-      colors[sv * 3] = colors[top * 3] * 0.65;
-      colors[sv * 3 + 1] = colors[top * 3 + 1] * 0.65;
-      colors[sv * 3 + 2] = colors[top * 3 + 2] * 0.65;
+      positions[sv * 3] = positions[src * 3];
+      positions[sv * 3 + 1] = positions[src * 3 + 1];
+      positions[sv * 3 + 2] = positions[src * 3 + 2];
+      normals[sv * 3] = normals[src * 3];
+      normals[sv * 3 + 1] = normals[src * 3 + 1];
+      normals[sv * 3 + 2] = normals[src * 3 + 2];
+      uvs[sv * 2] = uvs[src * 2];
+      uvs[sv * 2 + 1] = uvs[src * 2 + 1];
+      colors[sv * 3] = colors[src * 3] * 0.92;
+      colors[sv * 3 + 1] = colors[src * 3 + 1] * 0.92;
+      colors[sv * 3 + 2] = colors[src * 3 + 2] * 0.92;
+    }
+    const botStart = skirtCursor;
+    for (let i = 0; i < stride; i++) {
+      const src = topIndexFn(i);
+      const sv = skirtCursor++;
+      positions[sv * 3] = positions[src * 3];
+      positions[sv * 3 + 1] = positions[src * 3 + 1] - skirtDepthM;
+      positions[sv * 3 + 2] = positions[src * 3 + 2];
+      normals[sv * 3] = normals[src * 3];
+      normals[sv * 3 + 1] = normals[src * 3 + 1];
+      normals[sv * 3 + 2] = normals[src * 3 + 2];
+      uvs[sv * 2] = uvs[src * 2];
+      uvs[sv * 2 + 1] = uvs[src * 2 + 1];
+      colors[sv * 3] = colors[src * 3] * 0.55;
+      colors[sv * 3 + 1] = colors[src * 3 + 1] * 0.55;
+      colors[sv * 3 + 2] = colors[src * 3 + 2] * 0.55;
     }
     for (let i = 0; i < segments; i++) {
-      const t0 = topIndexFn(i);
-      const t1 = topIndexFn(i + 1);
-      const b0 = startVert + i;
-      const b1 = startVert + i + 1;
+      const t0 = topStart + i;
+      const t1 = topStart + i + 1;
+      const b0 = botStart + i;
+      const b1 = botStart + i + 1;
       if (flipWinding) {
         indices[ptr++] = t0;
         indices[ptr++] = t1;
@@ -163,10 +266,10 @@ export function buildChunkGeometry(
 
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
   geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
   geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   geometry.setIndex(new THREE.BufferAttribute(indices, 1));
-  geometry.computeVertexNormals();
   geometry.computeBoundingSphere();
 
   return {

@@ -7,7 +7,7 @@
 
 import * as THREE from 'three';
 import type { AppConfig, DayKeyframeConfig } from '../config';
-import { tileBoundsWorld, tileToLatLon, type TileCoord, type WorldOrigin } from '../core/geo';
+import { tileBoundsWorld, tileKey, tileToLatLon, type TileCoord, type WorldOrigin } from '../core/geo';
 import { OverpassClient } from '../data/overpass';
 import type { OsmChunkData, RgbaImage } from '../data/types';
 import type { ChunkManager } from '../terrain/chunkManager';
@@ -111,10 +111,25 @@ export class WorldManager {
 
     this.chunkManager.setRiverCarveProvider((key) => {
       if (!this.cfg.ENABLE_RIVER_CARVING) return undefined;
-      const segs = this.riverSegs.get(key);
-      if (!segs || segs.length === 0) return undefined;
+      const parts = key.split('/');
+      if (parts.length !== 3) return undefined;
+      const z = Number(parts[0]);
+      const tx = Number(parts[1]);
+      const ty = Number(parts[2]);
+      const maxTiles = Math.pow(2, z);
+      const combined: RiverCarveSeg[] = [];
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = ty + dy;
+        if (ny < 0 || ny >= maxTiles) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = ((tx + dx) % maxTiles + maxTiles) % maxTiles;
+          const segs = this.riverSegs.get(tileKey(z, nx, ny));
+          if (segs && segs.length > 0) combined.push(...segs);
+        }
+      }
+      if (combined.length === 0) return undefined;
       const depth = this.cfg.RIVER_CARVE_DEPTH_M;
-      return (wx, wz) => computeRiverCarveDepth(wx, wz, segs, depth);
+      return (wx, wz) => computeRiverCarveDepth(wx, wz, combined, depth);
     });
 
     this.chunkManager.onChunkDisposed((key) => {
@@ -186,7 +201,7 @@ export class WorldManager {
   ): void {
     const segs = extractRiverSegments(osm, origin);
     this.riverSegs.set(key, segs);
-    if (this.cfg.ENABLE_RIVER_CARVING && segs.length > 0) this.chunkManager.rebuildChunk(key);
+    if (this.cfg.ENABLE_RIVER_CARVING && segs.length > 0) this.chunkManager.rebuildChunkAndNeighbors(key);
 
     this.water.setChunkData(key, osm, origin);
     const { lampAnchors } = this.roads.setChunkData(key, osm, origin);
