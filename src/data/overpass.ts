@@ -9,10 +9,12 @@ import type {
   AgriculturalAreaFeature,
   ArtificialAreaFeature,
   BuildingFeature,
+  CoastlineFeature,
   OsmChunkData,
   RailwayFeature,
   RoadFeature,
   WaterFeature,
+  WaterKind,
   WoodlandFeature,
 } from './types';
 
@@ -43,12 +45,13 @@ const DEFAULT_MIRRORS = [
   'https://overpass.kumi.systems/api/interpreter',
 ];
 
-const IDB_KEY_PREFIX = 'v2:';
+const IDB_KEY_PREFIX = 'v3:';
 
 const ARTIFICIAL_LANDUSE_RE =
   /^(residential|commercial|industrial|retail|construction|garages|farmyard|quarry|railway|brownfield|landfill|cemetery)$/;
 const AGRICULTURAL_LANDUSE_RE =
-  /^(farmland|farm|orchard|vineyard|greenhouse_horticulture|plant_nursery|allotments|basin|salt_pond)$/;
+  /^(farmland|farm|orchard|vineyard|greenhouse_horticulture|plant_nursery|allotments|salt_pond)$/;
+const WATER_LANDUSE_RE = /^(reservoir|basin)$/;
 const ARTIFICIAL_AMENITY_RE = /^(parking|school|hospital)$/;
 const ARTIFICIAL_LEISURE_RE = /^(pitch|stadium|sports_centre|golf_course|park|garden)$/;
 const ARTIFICIAL_POWER_RE = /^(plant|substation)$/;
@@ -56,7 +59,7 @@ const TARGETED_MAN_MADE_RE = /^(works|wastewater_plant|water_works|storage_tank|
 const TARGETED_RAILWAY_RE = /^(rail|light_rail|tram|subway|narrow_gauge|yard|siding)$/;
 
 const ALL_LANDUSE_UNION =
-  '^(residential|commercial|industrial|retail|construction|garages|farmyard|quarry|railway|brownfield|landfill|cemetery|farmland|farm|orchard|vineyard|greenhouse_horticulture|plant_nursery|allotments|basin|salt_pond|meadow|forest)$';
+  '^(residential|commercial|industrial|retail|construction|garages|farmyard|quarry|railway|brownfield|landfill|cemetery|farmland|farm|orchard|vineyard|greenhouse_horticulture|plant_nursery|allotments|basin|reservoir|salt_pond|meadow|forest)$';
 
 export function buildOverpassQuery(b: OverpassBounds): string {
   const bbox = `${b.south.toFixed(6)},${b.west.toFixed(6)},${b.north.toFixed(6)},${b.east.toFixed(6)}`;
@@ -65,7 +68,7 @@ export function buildOverpassQuery(b: OverpassBounds): string {
     `way["highway"](${bbox});` +
     `way["railway"~"^(rail|light_rail|tram|subway|narrow_gauge|yard|siding)$"](${bbox});` +
     `way["waterway"](${bbox});` +
-    `way["natural"~"^(water|wood|scrub)$"](${bbox});` +
+    `way["natural"~"^(water|wetland|coastline|wood|scrub)$"](${bbox});` +
     `way["building"](${bbox});` +
     `way["landuse"~"${ALL_LANDUSE_UNION}"](${bbox});` +
     `way["amenity"~"^(parking|school|hospital)$"](${bbox});` +
@@ -73,8 +76,9 @@ export function buildOverpassQuery(b: OverpassBounds): string {
     `way["man_made"~"^(works|wastewater_plant|water_works|storage_tank|silo|greenhouse|solar_panel)$"](${bbox});` +
     `way["aeroway"](${bbox});` +
     `way["power"~"^(plant|substation)$"](${bbox});` +
+    `relation["type"="multipolygon"]["natural"~"^(water|wetland|wood|scrub)$"](${bbox});` +
+    `relation["type"="multipolygon"]["waterway"="riverbank"](${bbox});` +
     `relation["type"="multipolygon"]["landuse"~"${ALL_LANDUSE_UNION}"](${bbox});` +
-    `relation["type"="multipolygon"]["natural"~"^(wood|scrub)$"](${bbox});` +
     `relation["type"="multipolygon"]["amenity"~"^(parking|school|hospital)$"](${bbox});` +
     `relation["type"="multipolygon"]["leisure"~"^(pitch|stadium|sports_centre|golf_course|park|garden)$"](${bbox});` +
     `);out tags geom qt;`
@@ -181,6 +185,34 @@ function classifyAreaTags(tags: Record<string, string>): { category: 'artificial
   return null;
 }
 
+function parseOsmWidthMeters(raw?: string): number | undefined {
+  if (!raw) return undefined;
+  const s = raw.trim().toLowerCase();
+  const ftMatch = s.match(/^([0-9]+(?:\.[0-9]+)?)\s*(?:ft|feet|')$/);
+  if (ftMatch) {
+    const v = parseFloat(ftMatch[1]) * 0.3048;
+    return Number.isFinite(v) && v > 0 ? v : undefined;
+  }
+  const numMatch = s.match(/^([0-9]+(?:\.[0-9]+)?)\s*(?:m|meter|meters|metre|metres)?$/);
+  if (numMatch) {
+    const v = parseFloat(numMatch[1]);
+    return Number.isFinite(v) && v > 0 ? v : undefined;
+  }
+  return undefined;
+}
+
+function classifyWaterAreaTags(tags: Record<string, string>): WaterKind | null {
+  if (tags.natural === 'water') {
+    return tags.water === 'river' ? 'riverbank' : 'lake';
+  }
+  if (tags.waterway === 'riverbank') return 'riverbank';
+  if (tags.natural === 'wetland') return 'wetland';
+  if (tags.landuse === 'reservoir') return 'reservoir';
+  if (tags.landuse === 'basin') return 'basin';
+  if (tags.landuse && WATER_LANDUSE_RE.test(tags.landuse)) return 'reservoir';
+  return null;
+}
+
 function classifyWoodlandTags(tags: Record<string, string>): 'forest' | 'wood' | 'scrub' | null {
   if (tags.natural === 'wood') return 'wood';
   if (tags.natural === 'scrub') return 'scrub';
@@ -191,6 +223,7 @@ function classifyWoodlandTags(tags: Record<string, string>): 'forest' | 'wood' |
 export function parseOverpassJson(key: string, json: unknown): OsmChunkData {
   const roads: RoadFeature[] = [];
   const water: WaterFeature[] = [];
+  const coastlines: CoastlineFeature[] = [];
   const buildings: BuildingFeature[] = [];
   const areas: ArtificialAreaFeature[] = [];
   const agricultural: AgriculturalAreaFeature[] = [];
@@ -199,7 +232,7 @@ export function parseOverpassJson(key: string, json: unknown): OsmChunkData {
 
   const elements = (json as { elements?: RawOverpassElement[] })?.elements;
   if (!Array.isArray(elements)) {
-    return { key, roads, water, buildings, areas, agricultural, railways, woodland };
+    return { key, roads, water, coastlines, buildings, areas, agricultural, railways, woodland };
   }
 
   for (const el of elements) {
@@ -207,9 +240,10 @@ export function parseOverpassJson(key: string, json: unknown): OsmChunkData {
     const tags = el.tags;
 
     if (el.type === 'relation' && tags.type === 'multipolygon' && Array.isArray(el.members)) {
-      const woodKind = classifyWoodlandTags(tags);
-      const cls = woodKind ? null : classifyAreaTags(tags);
-      if (!cls && !woodKind) continue;
+      const waterKind = classifyWaterAreaTags(tags);
+      const woodKind = waterKind ? null : classifyWoodlandTags(tags);
+      const cls = waterKind || woodKind ? null : classifyAreaTags(tags);
+      if (!waterKind && !cls && !woodKind) continue;
       const outerSegs: LatLonPt[][] = [];
       const innerSegs: LatLonPt[][] = [];
       for (const m of el.members) {
@@ -221,7 +255,18 @@ export function parseOverpassJson(key: string, json: unknown): OsmChunkData {
       const outerRings = stitchRings(outerSegs);
       const innerRings = stitchRings(innerSegs);
       for (let i = 0; i < outerRings.length; i++) {
-        if (woodKind) {
+        if (waterKind) {
+          water.push({
+            id: el.id * 10 + i,
+            kind: waterKind,
+            isArea: true,
+            points: outerRings[i],
+            innerPolygons: innerRings.length > 0 ? innerRings : undefined,
+            waterTag: tags.water,
+            widthM: parseOsmWidthMeters(tags.width),
+            source: 'osm',
+          });
+        } else if (woodKind) {
           woodland.push({
             id: el.id * 10 + i,
             kind: woodKind,
@@ -251,11 +296,39 @@ export function parseOverpassJson(key: string, json: unknown): OsmChunkData {
       roads.push({ id: el.id, kind: tags.highway, points: pts });
     } else if (tags.railway && !tags.landuse && TARGETED_RAILWAY_RE.test(tags.railway)) {
       railways.push({ id: el.id, kind: tags.railway, points: pts });
-    } else if (tags.natural === 'water' || tags.waterway === 'riverbank') {
-      water.push({ id: el.id, kind: 'lake', isArea: true, points: pts });
-    } else if (tags.waterway) {
-      const kind = tags.waterway === 'river' || tags.waterway === 'canal' ? 'river' : 'stream';
-      water.push({ id: el.id, kind, isArea: false, points: pts });
+    } else if (tags.natural === 'coastline') {
+      coastlines.push({ id: el.id, points: pts });
+    } else if (classifyWaterAreaTags(tags) && pts.length >= 4) {
+      const wk = classifyWaterAreaTags(tags)!;
+      water.push({
+        id: el.id,
+        kind: wk,
+        isArea: true,
+        points: pts,
+        waterTag: tags.water,
+        widthM: parseOsmWidthMeters(tags.width),
+        source: 'osm',
+      });
+    } else if (tags.waterway && tags.waterway !== 'riverbank') {
+      const ww = tags.waterway;
+      const kind: WaterKind =
+        ww === 'river'
+          ? 'river'
+          : ww === 'canal'
+            ? 'canal'
+            : ww === 'drain'
+              ? 'drain'
+              : ww === 'ditch'
+                ? 'ditch'
+                : 'stream';
+      water.push({
+        id: el.id,
+        kind,
+        isArea: false,
+        points: pts,
+        widthM: parseOsmWidthMeters(tags.width),
+        source: 'osm',
+      });
     } else if (tags.building && pts.length >= 4) {
       const levels = tags['building:levels'] ? Number(tags['building:levels']) : undefined;
       const heightM = tags.height ? parseFloat(tags.height) : undefined;
@@ -282,7 +355,7 @@ export function parseOverpassJson(key: string, json: unknown): OsmChunkData {
     }
   }
 
-  return { key, roads, water, buildings, areas, agricultural, railways, woodland };
+  return { key, roads, water, coastlines, buildings, areas, agricultural, railways, woodland };
 }
 
 /** Merges multiple OsmChunkData results (e.g. from 4 quadrants) with ID deduplication. */
@@ -303,6 +376,7 @@ export function mergeOsmChunkData(key: string, parts: ReadonlyArray<OsmChunkData
     key,
     roads: dedupe(parts.map((p) => p.roads)),
     water: dedupe(parts.map((p) => p.water)),
+    coastlines: dedupe(parts.map((p) => p.coastlines ?? [])),
     buildings: dedupe(parts.map((p) => p.buildings)),
     areas: dedupe(parts.map((p) => p.areas ?? [])),
     agricultural: dedupe(parts.map((p) => p.agricultural ?? [])),

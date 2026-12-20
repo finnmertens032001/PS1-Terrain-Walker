@@ -17,6 +17,8 @@ export function createTerrainMaterial(
   forestDensityMap?: THREE.Texture | null,
   forestCanopyMap?: THREE.Texture | null,
   forestFloorMap?: THREE.Texture | null,
+  waterBedMap?: THREE.Texture | null,
+  beachMap?: THREE.Texture | null,
 ): THREE.MeshLambertMaterial {
   const mat = new THREE.MeshLambertMaterial({
     map: satTex,
@@ -26,8 +28,10 @@ export function createTerrainMaterial(
   });
 
   const hasForest = Boolean(forestDensityMap && forestCanopyMap && forestFloorMap);
+  const hasWaterBed = Boolean(waterBedMap);
+  const hasBeach = Boolean(beachMap);
   mat.customProgramCacheKey = () =>
-    hasForest ? 'psx-terrain-v4-forest-canopy' : 'psx-terrain-v3-cloudshadow';
+    `psx-terrain-v6-${hasForest ? 'f1' : 'f0'}-${hasWaterBed ? 'w1' : 'w0'}-${hasBeach ? 'b1' : 'b0'}`;
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uGrimeMap = { value: grimeMap };
@@ -48,6 +52,12 @@ export function createTerrainMaterial(
       shader.uniforms.uForestDensityMap = { value: forestDensityMap };
       shader.uniforms.uForestCanopyMap = { value: forestCanopyMap };
       shader.uniforms.uForestFloorMap = { value: forestFloorMap };
+    }
+    if (hasWaterBed) {
+      shader.uniforms.uWaterBedMap = { value: waterBedMap };
+    }
+    if (hasBeach) {
+      shader.uniforms.uBeachMap = { value: beachMap };
     }
 
     shader.vertexShader = shader.vertexShader
@@ -91,6 +101,8 @@ export function createTerrainMaterial(
         uniform float uBaseElevation;
         uniform float uForestMidRadiusM;
         ${hasForest ? 'uniform sampler2D uForestDensityMap;\nuniform sampler2D uForestCanopyMap;\nuniform sampler2D uForestFloorMap;' : ''}
+        ${hasWaterBed ? 'uniform sampler2D uWaterBedMap;' : ''}
+        ${hasBeach ? 'uniform sampler2D uBeachMap;' : ''}
         varying vec3 vTerrainWorldPos;
         varying vec3 vTerrainWorldNormal;
         varying vec3 vPsxTerrainAffine;`,
@@ -144,6 +156,43 @@ export function createTerrainMaterial(
               vec3 farForestCol = canopy * speciesTint * slopeRelief;
               sampledDiffuseColor.rgb = mix(sampledDiffuseColor.rgb, farForestCol, farBlend * 0.90);
             }
+          }
+          `
+              : ''
+          }
+
+          ${
+            hasWaterBed
+              ? `
+          // Darken/tint carved river & lake beds and soften baked satellite water pixels under 3D water
+          float wDepth = texture2D(uWaterBedMap, vMapUv).r;
+          if (wDepth > 0.02) {
+            float bedMix = smoothstep(0.02, 0.55, wDepth);
+            vec3 wetMud = vec3(0.18, 0.17, 0.13);
+            vec3 deepBed = vec3(0.07, 0.10, 0.11);
+            vec3 bedCol = mix(wetMud, deepBed, clamp(wDepth * 1.2, 0.0, 1.0));
+            // Suppress baked bright blue/cyan satellite water hues right inside carved basin
+            float bakedBlue = clamp((sampledDiffuseColor.b - max(sampledDiffuseColor.r, sampledDiffuseColor.g) * 0.85) * 3.0, 0.0, 1.0);
+            float tintAmt = clamp(bedMix * 0.78 + bakedBlue * bedMix * 0.25, 0.0, 0.88);
+            sampledDiffuseColor.rgb = mix(sampledDiffuseColor.rgb, bedCol, tintAmt);
+          }
+          `
+              : ''
+          }
+
+          ${
+            hasBeach
+              ? `
+          // Environment-aware beach/shoreline RGBA overlay with reused grime micro-grain
+          vec4 beach = texture2D(uBeachMap, vMapUv);
+          if (beach.a > 0.01) {
+            vec3 bGrainA = texture2D(uGrimeMap, vTerrainWorldPos.xz * 0.35).rgb;
+            vec3 bGrainB = texture2D(uGrimeMap, vTerrainWorldPos.xz * 0.11 + vec2(0.41, 0.73)).rgb;
+            vec3 bDetail = clamp(bGrainA * bGrainB * 2.1, vec3(0.76), vec3(1.22));
+            vec3 beachCol = beach.rgb * mix(vec3(1.0), bDetail, 0.60);
+            ${hasWaterBed ? 'float deepSuppress = 1.0 - smoothstep(0.48, 0.88, wDepth);' : 'float deepSuppress = 1.0;'}
+            float beachMix = smoothstep(0.04, 0.72, beach.a) * (0.30 + 0.70 * deepSuppress);
+            sampledDiffuseColor.rgb = mix(sampledDiffuseColor.rgb, beachCol, beachMix);
           }
           `
               : ''

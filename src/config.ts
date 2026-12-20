@@ -23,6 +23,7 @@ export interface AppConfig {
   INTERNAL_H: number;                  // Low-res framebuffer height (px). Lower = faster fillrate.
   CHUNK_ZOOM: number;                  // Web Mercator zoom for terrain chunks (~3.4 km at z=13).
   DRAW_RADIUS_CHUNKS: number;          // Streaming radius in tiles. Quadratic vertex/fetch cost.
+  Z15_UPGRADE_RADIUS_CHUNKS: number;   // Chebyshev radius (chunks) for z15 hi-res imagery upgrades. Quadratic fetch cost.
   LOD_NEAR_M: number;                  // High-LOD cutoff (m). Higher = more triangles.
   LOD_MID_M: number;                   // Medium-LOD cutoff (m). Higher = more triangles.
   LOD_HYSTERESIS_M: number;            // Deadband (m) stopping LOD flapping. Free.
@@ -49,6 +50,9 @@ export interface AppConfig {
   RELIEF_BOOST_SCALE: number;          // Relief multiplier when enabled. Build-time only.
   ENABLE_RIVER_CARVING: boolean;       // OSM river gorge carving toggle. Rebuild-time only.
   RIVER_CARVE_DEPTH_M: number;         // Max river carve depth (m). Rebuild-time only.
+  ENABLE_WATER_3D: boolean;            // Merged 3D water surface rendering toggle. Low (1 draw call).
+  ENABLE_WATER_CARVING: boolean;       // Carve river channels & lake basins into terrain. Rebuild-time only.
+  WATER_QUALITY: 0 | 1 | 2;            // 0=low, 1=med, 2=high water mesh detail & vertex cap.
   FPS_FALLBACK_THRESHOLD: number;      // FPS threshold for shedding quality. Free.
   FPS_FALLBACK_SECONDS: number;        // Sustained low-FPS duration before shedding. Free.
   TREE_LINE_M: number;                 // Alpine treeline elevation (m). Free.
@@ -169,6 +173,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   INTERNAL_H: 360,
   CHUNK_ZOOM: 13,
   DRAW_RADIUS_CHUNKS: 2,
+  Z15_UPGRADE_RADIUS_CHUNKS: 1,
   LOD_NEAR_M: 2800,
   LOD_MID_M: 5800,
   LOD_HYSTERESIS_M: 350,
@@ -193,8 +198,11 @@ export const DEFAULT_CONFIG: AppConfig = {
   ENABLE_AUTO_QUALITY: true,
   ENABLE_RELIEF_BOOST: false,
   RELIEF_BOOST_SCALE: 1.45,
-  ENABLE_RIVER_CARVING: false,
-  RIVER_CARVE_DEPTH_M: 28,
+  ENABLE_RIVER_CARVING: true,
+  RIVER_CARVE_DEPTH_M: 4.5,
+  ENABLE_WATER_3D: true,
+  ENABLE_WATER_CARVING: true,
+  WATER_QUALITY: 1,
   FPS_FALLBACK_THRESHOLD: 45,
   FPS_FALLBACK_SECONDS: 3,
   TREE_LINE_M: 1800,

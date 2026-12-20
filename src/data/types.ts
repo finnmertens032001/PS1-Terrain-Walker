@@ -27,10 +27,33 @@ export interface RoadFeature {
   points: Array<{ lat: number; lon: number }>;
 }
 
+export type WaterKind =
+  | 'river'
+  | 'stream'
+  | 'canal'
+  | 'drain'
+  | 'ditch'
+  | 'lake'
+  | 'riverbank'
+  | 'wetland'
+  | 'reservoir'
+  | 'basin'
+  | 'sea'
+  | 'imagery';
+
 export interface WaterFeature {
   id: number;
-  kind: 'river' | 'stream' | 'lake';
+  kind: WaterKind;
   isArea: boolean;
+  widthM?: number;
+  waterTag?: string;
+  points: Array<{ lat: number; lon: number }>;
+  innerPolygons?: Array<Array<{ lat: number; lon: number }>>;
+  source?: 'osm' | 'coastline' | 'imagery';
+}
+
+export interface CoastlineFeature {
+  id: number;
   points: Array<{ lat: number; lon: number }>;
 }
 
@@ -72,6 +95,7 @@ export interface OsmChunkData {
   key: TileKey;
   roads: RoadFeature[];
   water: WaterFeature[];
+  coastlines?: CoastlineFeature[];
   buildings: BuildingFeature[];
   areas?: ArtificialAreaFeature[];
   agricultural?: AgriculturalAreaFeature[];

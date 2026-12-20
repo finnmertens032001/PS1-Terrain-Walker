@@ -10,6 +10,7 @@ import { clamp, lerp } from '../core/math';
 import { fbm2D, hash2D } from '../core/noise';
 import { sampleGroundBiomePixel, type GroundBiomeId } from '../textures/groundData';
 import { sampleDemBilinear } from './elevation';
+import type { RegionalBiomeId } from './regionalBiome';
 import type { DemTile, OsmChunkData, RgbaImage } from './types';
 
 export const MASK_NATURAL = 0;
@@ -27,6 +28,7 @@ export interface NaturalizeOptions {
   urbanStrength?: number;
   farmlandEnabled?: boolean;
   farmlandStrength?: number;
+  regionalBiome?: RegionalBiomeId;
 }
 
 export interface NaturalizeStats {
@@ -46,6 +48,7 @@ export interface NaturalizeStats {
 export interface NaturalizeResult {
   image: RgbaImage;
   mask: Uint8Array;
+  waterMask: Uint8Array;
   stats: NaturalizeStats;
 }
 
@@ -71,6 +74,32 @@ const DRY_EARTH_TONES: ReadonlyArray<readonly [number, number, number]> = [
   [128, 134, 78],
   [138, 136, 86],
   [138, 118, 86],
+];
+
+// Arid desert mosaic matching EARTHY_TERRAIN_PALETTE sand/dust/rock/dry-scrub entries (lum ~110-180, ZERO green)
+const DESERT_SAND_TONES: ReadonlyArray<readonly [number, number, number]> = [
+  [144, 128, 96],
+  [156, 138, 106],
+  [164, 146, 112],
+  [172, 154, 118],
+  [180, 162, 126],
+];
+const DESERT_GRAVEL_TONES: ReadonlyArray<readonly [number, number, number]> = [
+  [116, 102, 78],
+  [132, 116, 88],
+  [138, 118, 86],
+  [150, 138, 114],
+];
+const DESERT_ROCK_TONES: ReadonlyArray<readonly [number, number, number]> = [
+  [132, 128, 118],
+  [150, 138, 114],
+  [168, 156, 132],
+  [186, 170, 138],
+];
+const DESERT_SCRUB_TONES: ReadonlyArray<readonly [number, number, number]> = [
+  [124, 108, 76],
+  [138, 118, 86],
+  [144, 128, 96],
 ];
 
 function rgbLum(r: number, g: number, b: number): number {
@@ -534,18 +563,28 @@ function chooseFallbackBiome(
   hasDem: boolean,
   treeLineM: number,
   absLat: number,
+  regionalBiome?: RegionalBiomeId,
 ): GroundBiomeId {
   if (hasDem) {
     if (avgElev >= treeLineM * 0.96) return 'snow';
     if (avgSlopeDeg >= 22) return 'rock';
   }
-  if (naturalCount >= 16) {
-    if (meanG > meanR + 3 && meanG > meanB + 5) return 'grass';
-    if (meanR > meanG + 10 && meanG > meanB + 12 && meanLum > 96 && absLat < 42) return 'sand';
-    if (meanSat < 0.14 && meanLum > 102) return 'gravel';
-    return 'grass';
+  if (regionalBiome === 'arid') {
+    return 'sand';
   }
-  if (absLat < 32 && meanR > meanG + 14) return 'sand';
+  if (regionalBiome === 'snow') {
+    return 'snow';
+  }
+  if (naturalCount >= 16) {
+    if (meanR > meanG + 6 && meanG > meanB + 8 && meanLum > 92) return 'sand';
+    if (regionalBiome === 'semi_arid' && meanG <= meanR + 6) {
+      return meanSat < 0.14 ? 'gravel' : 'sand';
+    }
+    if (meanG > meanR + 3 && meanG > meanB + 5) return 'grass';
+    if (meanSat < 0.14 && meanLum > 102) return 'gravel';
+    return regionalBiome === 'semi_arid' ? 'sand' : 'grass';
+  }
+  if (regionalBiome === 'semi_arid' || (absLat < 32 && meanR > meanG + 10)) return 'sand';
   return 'grass';
 }
 
@@ -912,6 +951,7 @@ export function naturalizeSatelliteBuffer(
   const osm = opts.osm;
   const dem = opts.dem;
   const hasDem = dem !== undefined;
+  const regionalBiome = opts.regionalBiome;
 
   const seedX = tile ? tile.x * w : 0;
   const seedY = tile ? tile.y * h : 0;
@@ -1034,10 +1074,11 @@ export function naturalizeSatelliteBuffer(
     for (const wf of osm.water) {
       const pts = proj(wf.points);
       if (wf.isArea && pts.length >= 3) {
-        rasterizeMultiPolygon(waterMask, w, h, pts, undefined, 1, scratch);
+        const inners = wf.innerPolygons?.map(proj);
+        rasterizeMultiPolygon(waterMask, w, h, pts, inners, 1, scratch);
       } else {
-        const halfPx = (wf.kind === 'river' ? 14 : 6) * pxPerMeter;
-        rasterizePolyline(waterMask, w, h, pts, Math.max(1, halfPx), 1);
+        const halfM = (wf.widthM ?? (wf.kind === 'river' ? 18 : wf.kind === 'canal' ? 12 : 5.5)) * 0.5;
+        rasterizePolyline(waterMask, w, h, pts, Math.max(1, halfM * pxPerMeter), 1);
       }
     }
 
@@ -1077,7 +1118,7 @@ export function naturalizeSatelliteBuffer(
     }
   }
 
-  // Water protection
+  // Water protection & improved imagery water classification (OSM hint + blue/dark/low-texture + DEM<=0 sea)
   const isWater = new Uint8Array(total);
   for (let i = 0; i < total; i++) {
     if (waterMask[i]) { isWater[i] = 1; continue; }
@@ -1085,7 +1126,18 @@ export function naturalizeSatelliteBuffer(
     const r = data[o];
     const g = data[o + 1];
     const b = data[o + 2];
-    if (b - r > 12 && b >= g - 4 && lum[i] < 155) {
+    const l = lum[i];
+    const tx = localTex[i];
+    const s = sat[i];
+    // Classic blue water
+    const isBlue = b - r > 12 && b >= g - 4 && l < 155;
+    // Deep dark water (ocean, shadowless rivers, muddy/teal Nile water) with very low texture
+    const isDarkSmoothWater = l < 56 && b >= r - 2 && b >= g - 10 && tx < 5.5 && s < 0.45 && (2 * g - r - b) < 18;
+    // Flat teal/cyan river or lagoon water
+    const isTealSmoothWater = g - r > 6 && b - r > 4 && l >= 24 && l < 120 && tx < 6.0 && b >= g * 0.72;
+    // DEM <= 0 m sea level with water-like smooth non-sand pixels
+    const isLowSea = Boolean(elev && elev[i] <= 0.25 && tx < 6.5 && b >= r - 4 && l < 150 && !(r > g + 6 && g > b + 6));
+    if (isBlue || isDarkSmoothWater || isTealSmoothWater || isLowSea) {
       isWater[i] = 1;
     }
   }
@@ -1517,9 +1569,19 @@ export function naturalizeSatelliteBuffer(
   const maskedRatio = maskedTotal / Math.max(1, total);
 
   if (maskedTotal === 0) {
+    const emptyBiome = regionalBiome === 'arid'
+      ? 'sand'
+      : regionalBiome === 'snow'
+        ? 'snow'
+        : hasDem && avgElev >= treeLineM * 0.96
+          ? 'snow'
+          : avgSlopeDeg >= 22
+            ? 'rock'
+            : 'grass';
     return {
       image: { width: w, height: h, data: new Uint8ClampedArray(data) },
       mask,
+      waterMask: isWater,
       stats: {
         totalPixels: total,
         artificialPixels: 0,
@@ -1529,7 +1591,7 @@ export function naturalizeSatelliteBuffer(
         osmMaskPixels: 0,
         heuristicMaskPixels: 0,
         maskedRatio: 0,
-        biome: hasDem && avgElev >= treeLineM * 0.96 ? 'snow' : avgSlopeDeg >= 22 ? 'rock' : 'grass',
+        biome: emptyBiome,
         naturalMedianLum: tileMedLum,
         fillMeanLum: tileMedLum,
       },
@@ -1546,31 +1608,42 @@ export function naturalizeSatelliteBuffer(
   const natStep = Math.max(1, Math.floor(total / 4096));
   let natSampleCount = 0;
 
-  for (let i = 0; i < total; i++) {
-    if (mask[i] === MASK_NATURAL && !isWater[i] && !isSnow[i] && exg[i] > 8 && lum[i] < 175) {
-      const o = i * 4;
-      sumR += data[o]; sumG += data[o + 1]; sumB += data[o + 2];
-      sumSat += sat[i]; sumLum += lum[i];
-      natCount++;
-      sourceSeed[i] = 1;
-      if (i % natStep === 0 && natSampleCount < natLumSamples.length) {
-        natLumSamples[natSampleCount++] = lum[i];
+  // Avoid biasing arid/desert tiles toward a tiny oasis or river-bank strip of green pixels
+  const preferGreenSeeds = regionalBiome !== 'arid' && regionalBiome !== 'snow';
+  if (preferGreenSeeds) {
+    for (let i = 0; i < total; i++) {
+      if (mask[i] === MASK_NATURAL && !isWater[i] && !isSnow[i] && exg[i] > 8 && lum[i] < 175) {
+        const o = i * 4;
+        sumR += data[o]; sumG += data[o + 1]; sumB += data[o + 2];
+        sumSat += sat[i]; sumLum += lum[i];
+        natCount++;
+        sourceSeed[i] = 1;
+        if (i % natStep === 0 && natSampleCount < natLumSamples.length) {
+          natLumSamples[natSampleCount++] = lum[i];
+        }
       }
     }
   }
 
-  // Fallback for rocky/arid tiles with minimal green vegetation
-  if (natCount < 16) {
+  // Fallback for rocky/arid tiles with minimal green vegetation (or when green seeds are suppressed)
+  let unmaskedNonWater = 0;
+  for (let i = 0; i < total; i++) {
+    if (mask[i] === MASK_NATURAL && !isWater[i] && !isSnow[i]) unmaskedNonWater++;
+  }
+  const greenTooSparse = preferGreenSeeds && unmaskedNonWater > 64 && natCount < unmaskedNonWater * 0.18;
+
+  if (natCount < 16 || !preferGreenSeeds || greenTooSparse) {
+    sumR = 0; sumG = 0; sumB = 0; sumSat = 0; sumLum = 0;
+    natCount = 0;
+    sourceSeed.fill(0);
     natSampleCount = 0;
     for (let i = 0; i < total; i++) {
       if (mask[i] === MASK_NATURAL && !isWater[i] && !isSnow[i]) {
-        if (!sourceSeed[i]) {
-          const o = i * 4;
-          sumR += data[o]; sumG += data[o + 1]; sumB += data[o + 2];
-          sumSat += sat[i]; sumLum += lum[i];
-          natCount++;
-          sourceSeed[i] = 1;
-        }
+        const o = i * 4;
+        sumR += data[o]; sumG += data[o + 1]; sumB += data[o + 2];
+        sumSat += sat[i]; sumLum += lum[i];
+        natCount++;
+        sourceSeed[i] = 1;
         if (i % natStep === 0 && natSampleCount < natLumSamples.length) {
           natLumSamples[natSampleCount++] = lum[i];
         }
@@ -1604,7 +1677,7 @@ export function naturalizeSatelliteBuffer(
 
   const biome = chooseFallbackBiome(
     natCount, meanR, meanG, meanB, meanSat, meanLum,
-    avgElev, avgSlopeDeg, hasDem, treeLineM, absLat,
+    avgElev, avgSlopeDeg, hasDem, treeLineM, absLat, regionalBiome,
   );
 
   // 11. Distance fields & mosaic brightness-matched rewilding fill
@@ -1669,13 +1742,40 @@ export function naturalizeSatelliteBuffer(
       }
 
       // Never crush fill darker than natural median unless surroundings are genuinely dense dark forest
-      const isDarkForestHood = nCnt >= 24 && localNatLum < Math.min(72, natMedLum * 0.88);
-      const minAllowedLum = isDarkForestHood ? Math.max(52, localNatLum * 0.92) : Math.max(68, natMedLum * 0.92);
-      targetLum = clamp(targetLum, minAllowedLum, 146);
+      const isAridFill = biome === 'sand' || regionalBiome === 'arid';
+      const isDarkForestHood = !isAridFill && nCnt >= 24 && localNatLum < Math.min(72, natMedLum * 0.88);
+      const minAllowedLum = isAridFill
+        ? Math.max(110, natMedLum * 0.88)
+        : isDarkForestHood
+          ? Math.max(52, localNatLum * 0.92)
+          : Math.max(68, natMedLum * 0.92);
+      const maxAllowedLum = isAridFill ? 178 : 146;
+      targetLum = clamp(targetLum, minAllowedLum, maxAllowedLum);
 
       // Build organic biome mosaic base
       let fillR = 0, fillG = 0, fillB = 0;
-      if (biome === 'grass') {
+      if (biome === 'sand' || regionalBiome === 'arid') {
+        const rockW = clamp((0.35 - macro) * 2.8, 0, 1);
+        const gravelW = clamp(1 - Math.abs(macro - 0.48) * 3.8, 0, 1);
+        const dryScrubW = clamp((dryNoise - 0.68) * 2.6, 0, 0.55);
+
+        const sC = pickTone(DESERT_SAND_TONES, macro * 0.5 + mid * 0.5);
+        const gC = pickTone(DESERT_GRAVEL_TONES, mid);
+        const rC = pickTone(DESERT_ROCK_TONES, mid);
+        const dC = pickTone(DESERT_SCRUB_TONES, mid);
+
+        fillR = lerp(sC[0], gC[0], gravelW * 0.45);
+        fillG = lerp(sC[1], gC[1], gravelW * 0.45);
+        fillB = lerp(sC[2], gC[2], gravelW * 0.45);
+
+        fillR = lerp(fillR, rC[0], rockW * 0.52);
+        fillG = lerp(fillG, rC[1], rockW * 0.52);
+        fillB = lerp(fillB, rC[2], rockW * 0.52);
+
+        fillR = lerp(fillR, dC[0], dryScrubW * 0.45);
+        fillG = lerp(fillG, dC[1], dryScrubW * 0.45);
+        fillB = lerp(fillB, dC[2], dryScrubW * 0.45);
+      } else if (biome === 'grass') {
         const forestW = clamp((0.36 - macro) * 3.8, 0, 1);
         const dryW = clamp((dryNoise - 0.62) * 3.0, 0, 0.82);
         const scrubW = clamp(1 - Math.abs(macro - 0.46) * 4.5, 0, 1);
@@ -1754,6 +1854,7 @@ export function naturalizeSatelliteBuffer(
   return {
     image: { width: w, height: h, data: out },
     mask,
+    waterMask: isWater,
     stats: {
       totalPixels: total,
       artificialPixels: artCount,

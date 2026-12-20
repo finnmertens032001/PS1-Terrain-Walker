@@ -26,6 +26,8 @@ import {
   type ForestField,
   type ForestSample,
 } from './forestField';
+import { sampleBeachBufferAlpha } from './beachSystem';
+import type { WaterMeshBounds, WaterMeshDetector } from './waterMeshDetector';
 import type { WeatherState } from './weather';
 
 export interface TrunkCollider {
@@ -48,6 +50,14 @@ interface FieldBounds {
   minZ: number;
   sizeM: number;
   field: ForestField;
+}
+
+interface BeachMaskEntry {
+  minX: number;
+  minZ: number;
+  sizeM: number;
+  data: Uint8Array;
+  size: number;
 }
 
 interface PooledBucket {
@@ -167,7 +177,8 @@ function makeFoliageBandMaterial(
         uniform vec2 uWindDir;
         uniform float uWindStrength;
         uniform float uSwayAmp;
-        varying vec3 vVegWorldPos;`,
+        varying vec3 vVegWorldPos;
+        varying vec2 vVegInstXZ;`,
       )
       .replace(
         '#include <begin_vertex>',
@@ -192,30 +203,37 @@ function makeFoliageBandMaterial(
         '#include <project_vertex>',
         `#include <project_vertex>
         vec4 wPos4 = vec4(transformed, 1.0);
+        vec4 wInst4 = vec4(0.0, 0.0, 0.0, 1.0);
         #ifdef USE_INSTANCING
           wPos4 = instanceMatrix * wPos4;
+          wInst4 = instanceMatrix * wInst4;
         #endif
-        vVegWorldPos = (modelMatrix * wPos4).xyz;`,
+        vVegWorldPos = (modelMatrix * wPos4).xyz;
+        vVegInstXZ = (modelMatrix * wInst4).xz;`,
       );
 
     const fadeSnippet =
       fadeMode === 'near' || fadeMode === 'trunk'
         ? `
-          float camD = length(vVegWorldPos.xz - uCameraPos.xz);
+          float camD = length(vVegInstXZ - uCameraPos.xz);
+          float fragD = length(vVegWorldPos.xz - uCameraPos.xz);
           float fadeVis = 1.0 - smoothstep(uNearRadius * 0.78, uNearRadius * 1.04, camD);
+          if (fragD < 0.75) fadeVis = 0.0;
           if (fadeVis <= bayer4Threshold(gl_FragCoord.xy) + 0.02) discard;
         `
         : fadeMode === 'shrub'
           ? `
-          float camD = length(vVegWorldPos.xz - uCameraPos.xz);
+          float camD = length(vVegInstXZ - uCameraPos.xz);
+          float fragD = length(vVegWorldPos.xz - uCameraPos.xz);
           float fadeVis = 1.0 - smoothstep(uNearRadius * 0.48, uNearRadius * 0.74, camD);
+          if (fragD < 0.6) fadeVis = 0.0;
           if (fadeVis <= bayer4Threshold(gl_FragCoord.xy) + 0.02) discard;
         `
           : `
-          float camD = length(vVegWorldPos.xz - uCameraPos.xz);
-          float visIn = smoothstep(uNearRadius * 0.70, uNearRadius * 0.98, camD);
+          float camD = length(vVegInstXZ - uCameraPos.xz);
+          float visIn = smoothstep(uNearRadius * 0.76, uNearRadius * 1.02, camD);
           float visOut = 1.0 - smoothstep(uMidRadius * 0.80, uMidRadius * 1.04, camD);
-          float fadeVis = visIn * visOut;
+          float fadeVis = camD < uNearRadius * 0.72 ? 0.0 : visIn * visOut;
           if (fadeVis <= bayer4Threshold(gl_FragCoord.xy) + 0.02) discard;
         `;
 
@@ -227,6 +245,7 @@ function makeFoliageBandMaterial(
         uniform float uNearRadius;
         uniform float uMidRadius;
         varying vec3 vVegWorldPos;
+        varying vec2 vVegInstXZ;
         ${BAYER_GLSL}`,
       )
       .replace(
@@ -260,11 +279,14 @@ export class VegetationSystem {
   private readonly group = new THREE.Group();
   private readonly fields = new Map<string, FieldBounds>();
   private lastFieldHit: FieldBounds | null = null;
+  private readonly beachMasks = new Map<string, BeachMaskEntry>();
+  private lastBeachHit: BeachMaskEntry | null = null;
   private readonly nearCells = new Map<string, CachedCell>();
   private readonly midCells = new Map<string, CachedCell>();
   private readonly buildQueue: Array<{ key: string; cellX: number; cellZ: number; band: 'near' | 'mid'; distSq: number }> = [];
   private readonly buildQueuedKeys = new Set<string>();
   private readonly sampler: HeightSampler;
+  private waterDetector: WaterMeshDetector | null = null;
   private cfg: AppConfig;
   private qualityDensityScale = 1.0;
   private qualityRadiusScale = 1.0;
@@ -470,23 +492,116 @@ export class VegetationSystem {
     this.packDirty = true;
   }
 
-  private invalidateRegion(minX: number, minZ: number, sizeM: number): void {
-    const maxX = minX + sizeM;
-    const maxZ = minZ + sizeM;
+  setWaterDetector(detector: WaterMeshDetector | null): void {
+    this.waterDetector = detector;
+    this.invalidateCells();
+  }
+
+  setBeachMask(
+    key: string,
+    minX: number,
+    minZ: number,
+    sizeM: number,
+    data: Uint8Array | null,
+    size: number,
+  ): void {
+    let hasCoverage = false;
+    if (data && data.length >= size * size * 4) {
+      for (let i = 3; i < data.length; i += 4) {
+        if (data[i] > 32) {
+          hasCoverage = true;
+          break;
+        }
+      }
+    }
+    const prev = this.beachMasks.get(key);
+    if (!hasCoverage) {
+      if (!prev) return;
+      if (this.lastBeachHit === prev) this.lastBeachHit = null;
+      this.beachMasks.delete(key);
+      this.invalidateRegion(minX, minZ, sizeM);
+      return;
+    }
+    const entry: BeachMaskEntry = { minX, minZ, sizeM, data: data!, size };
+    this.beachMasks.set(key, entry);
+    this.lastBeachHit = entry;
+    this.invalidateRegion(minX, minZ, sizeM);
+  }
+
+  removeBeachMask(key: string): void {
+    const prev = this.beachMasks.get(key);
+    if (!prev) return;
+    if (this.lastBeachHit === prev) this.lastBeachHit = null;
+    this.beachMasks.delete(key);
+    this.invalidateRegion(prev.minX, prev.minZ, prev.sizeM);
+  }
+
+  private sampleBeachAlphaAt(wx: number, wz: number): number {
+    if (this.beachMasks.size === 0) return 0;
+    const cached = this.lastBeachHit;
+    if (
+      cached &&
+      wx >= cached.minX &&
+      wx <= cached.minX + cached.sizeM &&
+      wz >= cached.minZ &&
+      wz <= cached.minZ + cached.sizeM
+    ) {
+      return sampleBeachBufferAlpha(
+        cached.data,
+        cached.size,
+        (wx - cached.minX) / cached.sizeM,
+        (wz - cached.minZ) / cached.sizeM,
+      );
+    }
+    for (const entry of this.beachMasks.values()) {
+      if (
+        wx >= entry.minX &&
+        wx <= entry.minX + entry.sizeM &&
+        wz >= entry.minZ &&
+        wz <= entry.minZ + entry.sizeM
+      ) {
+        this.lastBeachHit = entry;
+        return sampleBeachBufferAlpha(
+          entry.data,
+          entry.size,
+          (wx - entry.minX) / entry.sizeM,
+          (wz - entry.minZ) / entry.sizeM,
+        );
+      }
+    }
+    return 0;
+  }
+
+  invalidateBounds(bounds: WaterMeshBounds, padM = 12): void {
+    const minX = bounds.minX - padM;
+    const minZ = bounds.minZ - padM;
+    const sizeX = Math.max(1, bounds.maxX + padM - minX);
+    const sizeZ = Math.max(1, bounds.maxZ + padM - minZ);
+    const maxX = minX + sizeX;
+    const maxZ = minZ + sizeZ;
+    let changed = false;
     for (const [k, c] of this.nearCells.entries()) {
       const half = NEAR_CELL_M * 0.5;
       if (c.cx + half >= minX && c.cx - half <= maxX && c.cz + half >= minZ && c.cz - half <= maxZ) {
         this.nearCells.delete(k);
+        changed = true;
       }
     }
     for (const [k, c] of this.midCells.entries()) {
       const half = MID_CELL_M * 0.5;
       if (c.cx + half >= minX && c.cx - half <= maxX && c.cz + half >= minZ && c.cz - half <= maxZ) {
         this.midCells.delete(k);
+        changed = true;
       }
     }
-    this.lastScanX = Infinity;
-    this.packDirty = true;
+    if (changed) {
+      this.lastScanX = Infinity;
+      this.packDirty = true;
+    }
+  }
+
+  private invalidateRegion(minX: number, minZ: number, sizeM: number): void {
+    this.invalidateBounds({ minX, minZ, maxX: minX + sizeM, maxZ: minZ + sizeM }, 0);
   }
 
   sampleForestAt(wx: number, wz: number): ForestSample | null {
@@ -561,14 +676,31 @@ export class VegetationSystem {
       const inst = instances[i];
       const h = this.sampler.heightAt(inst.wx, inst.wz);
       if (h === null) continue;
+      // Check fast O(1) beach mask first: keep trees & mid clumps completely behind the beach belt
+      const beachAlpha = this.sampleBeachAlphaAt(inst.wx, inst.wz);
+      if (beachAlpha > 0) {
+        if (band === 'mid' && beachAlpha > 0.12) continue;
+        if (inst.isUndergrowth && beachAlpha > 0.55) continue;
+        if (!inst.isUndergrowth && beachAlpha > 0.14) continue;
+      }
+      // Inhibit vegetation anywhere on or along the shoreline slope of rendered water meshes
+      if (this.waterDetector) {
+        const marginM = band === 'mid' ? 18.0 : inst.isUndergrowth ? 5.0 : 14.0;
+        const maxAboveWaterM = band === 'mid' ? 7.0 : inst.isUndergrowth ? 3.0 : 6.5;
+        if (this.waterDetector.isOnWaterMesh(inst.wx, inst.wz, h, marginM, maxAboveWaterM)) {
+          continue;
+        }
+      }
       if (h < minY) minY = h;
       if (h + inst.heightM > maxY) maxY = h + inst.heightM;
 
       if (band === 'mid') {
-        _pos.set(inst.wx, h - 0.8, inst.wz);
+        const safeH = clamp(inst.heightM, 4, 28);
+        const safeW = clamp(inst.widthM, 4, safeH * 1.48);
+        _pos.set(inst.wx, h - 0.6, inst.wz);
         _euler.set(0, inst.yaw, 0);
         _quat.setFromEuler(_euler);
-        _scale.set(inst.widthM, inst.heightM, inst.widthM);
+        _scale.set(safeW, safeH, safeW);
         _m4.compose(_pos, _quat, _scale);
         const target =
           inst.species === SPECIES_CONIFER || inst.species === SPECIES_DWARF_PINE
@@ -582,10 +714,12 @@ export class VegetationSystem {
       }
 
       if (inst.isUndergrowth) {
+        const safeH = clamp(inst.heightM, 0.5, 2.8);
+        const safeW = clamp(inst.widthM, 0.5, safeH * 1.5);
         _pos.set(inst.wx, h - 0.18, inst.wz);
         _euler.set(0, inst.yaw, 0);
         _quat.setFromEuler(_euler);
-        _scale.set(inst.widthM, inst.heightM, inst.widthM);
+        _scale.set(safeW, safeH, safeW);
         _m4.compose(_pos, _quat, _scale);
         const useFern = inst.species === SPECIES_BROADLEAF || hash2D(Math.round(inst.wx), Math.round(inst.wz), 8819) > 0.52;
         const target = useFern ? ferns : bushes;
@@ -594,19 +728,21 @@ export class VegetationSystem {
         continue;
       }
 
-      // Near individual tree (stays vertical on slopes)
+      // Near individual tree (stays vertical on slopes, clamped relative to tree height)
       _euler.set(0, inst.yaw, 0);
       _quat.setFromEuler(_euler);
 
+      const safeTreeH = clamp(inst.heightM, 2.0, 32.0);
+      const safeTreeW = clamp(inst.widthM, 1.5, safeTreeH * 1.18);
       const crownBaseFrac =
         inst.species === SPECIES_DWARF_PINE
           ? 0.0
           : inst.species === SPECIES_CONIFER
             ? 0.14
             : 0.30;
-      const crownH = inst.heightM * (1 - crownBaseFrac);
-      _pos.set(inst.wx, h - 0.3 + inst.heightM * crownBaseFrac, inst.wz);
-      _scale.set(inst.widthM, crownH, inst.widthM);
+      const crownH = safeTreeH * (1 - crownBaseFrac);
+      _pos.set(inst.wx, h - 0.3 + safeTreeH * crownBaseFrac, inst.wz);
+      _scale.set(safeTreeW, crownH, safeTreeW);
       _m4.compose(_pos, _quat, _scale);
 
       const crownTarget =
@@ -684,9 +820,10 @@ export class VegetationSystem {
         this.packDirty = true;
       }
     }
+    const midMinR = Math.max(0, nearR * 0.72 - MID_CELL_M * 0.25);
     for (const [k, c] of this.midCells.entries()) {
       const dist = Math.hypot(c.cx - px, c.cz - pz);
-      if (dist > midKeepR || dist < Math.max(0, nearR * 0.55 - MID_CELL_M)) {
+      if (dist > midKeepR || dist < midMinR * 0.75) {
         this.midCells.delete(k);
         this.packDirty = true;
       }
@@ -713,7 +850,7 @@ export class VegetationSystem {
     };
 
     queueMissing('near', NEAR_CELL_M, 0, nearR, this.nearCells);
-    queueMissing('mid', MID_CELL_M, Math.max(0, nearR * 0.55 - MID_CELL_M), midR, this.midCells);
+    queueMissing('mid', MID_CELL_M, midMinR, midR, this.midCells);
 
     // Nearest NEAR cells first, then nearest MID cells
     this.buildQueue.sort((a, b) => {
@@ -900,7 +1037,7 @@ export class VegetationSystem {
       this.lastScanTime = elapsed;
     }
 
-    this.pumpCellBuilds(4.5);
+    this.pumpCellBuilds(2.5);
 
     const yaw = camera.rotation.y;
     const pitch = camera.rotation.x;
@@ -975,6 +1112,8 @@ export class VegetationSystem {
   clear(): void {
     this.fields.clear();
     this.lastFieldHit = null;
+    this.beachMasks.clear();
+    this.lastBeachHit = null;
     this.invalidateCells();
     this.activeCounts = { nearTrees: 0, midClumps: 0, undergrowth: 0 };
   }

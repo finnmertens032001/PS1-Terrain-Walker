@@ -7,7 +7,8 @@ import { latLonToTileFloat, metersPerPixel, tileToLatLon, type TileCoord } from 
 import { clamp, lerp } from '../core/math';
 import { fbm2D, hash2D } from '../core/noise';
 import { sampleDemBilinear } from '../data/elevation';
-import { MASK_AGRICULTURAL, MASK_ARTIFICIAL, MASK_NATURAL } from '../data/naturalize';
+import { MASK_AGRICULTURAL, MASK_ARTIFICIAL } from '../data/naturalize';
+import type { RegionalBiomeId } from '../data/regionalBiome';
 import type { DemTile, OsmChunkData, RgbaImage } from '../data/types';
 
 export const FOREST_FIELD_SIZE = 128;
@@ -43,9 +44,13 @@ export interface ForestField {
 export interface ForestFieldOptions {
   tile: TileCoord;
   satActive: RgbaImage;
+  /** Pre-naturalize raw imagery used as true canopy evidence (prevents rewilded fill from spawning fake forests). */
+  satRaw?: RgbaImage;
   dem: DemTile;
   treeLineM: number;
   mask?: Uint8Array | null;
+  waterMask?: Uint8Array | null;
+  regionalBiome?: RegionalBiomeId;
   osm?: OsmChunkData;
   excludeRoads?: boolean;
   excludeBuildings?: boolean;
@@ -194,9 +199,13 @@ function projectToGrid(
 export function computeForestField(opts: ForestFieldOptions): ForestField {
   const size = FOREST_FIELD_SIZE;
   const total = size * size;
-  const { tile, satActive, dem, treeLineM, mask, osm } = opts;
+  const { tile, satActive, satRaw, dem, treeLineM, mask, waterMask, regionalBiome, osm } = opts;
   const excludeRoads = opts.excludeRoads ?? false;
   const excludeBuildings = opts.excludeBuildings ?? false;
+  const isArid = regionalBiome === 'arid';
+  const isSemiArid = regionalBiome === 'semi_arid';
+  // Use pre-naturalize imagery as canopy evidence whenever supplied
+  const canopySrc = satRaw ?? satActive;
 
   const density = new Uint8Array(total);
   const species = new Uint8Array(total);
@@ -206,6 +215,7 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
   // 1. Pre-rasterize OSM woodland, water, and active road/building exclusions
   const osmWood = new Uint8Array(total); // 1 = forest/wood, 2 = scrub
   const osmExcl = new Uint8Array(total); // 1 = water / road / building
+  const waterCells = new Uint8Array(total); // 1 = any OSM/imagery water cell (for oasis bank check)
   const centerLat = tileToLatLon(tile.x + 0.5, tile.y + 0.5, tile.z).lat;
   const tileSizeM = metersPerPixel(centerLat, tile.z) * 256;
   const cellM = tileSizeM / size;
@@ -222,10 +232,13 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
     for (const water of osm.water) {
       const pts = projectToGrid(water.points, tile, size);
       if (water.isArea && pts.length >= 4) {
-        rasterizePolygon(osmExcl, size, pts, undefined, 1);
+        rasterizePolygon(osmExcl, size, pts, water.innerPolygons?.map((r) => projectToGrid(r, tile, size)), 1);
+        rasterizePolygon(waterCells, size, pts, water.innerPolygons?.map((r) => projectToGrid(r, tile, size)), 1);
       } else {
-        const radCells = Math.max(0.55, (water.kind === 'river' ? 14 : 6) / cellM);
+        const halfM = (water.widthM ?? (water.kind === 'river' ? 18 : water.kind === 'canal' ? 12 : 5.5)) * 0.5;
+        const radCells = Math.max(0.55, halfM / cellM);
         rasterizeThickLine(osmExcl, size, pts, radCells, 1);
+        rasterizeThickLine(waterCells, size, pts, Math.max(1.0, radCells + 1.0), 1);
       }
     }
     if (excludeRoads) {
@@ -255,11 +268,54 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
   }
 
   const rawDensity = new Float32Array(total);
+  const realCanopyCell = new Uint8Array(total); // Evidence from original imagery or OSM wood
   const rewildedCell = new Uint8Array(total);
-  const mw = satActive.width;
-  const mh = satActive.height;
-  const satData = satActive.data;
+  const mw = canopySrc.width;
+  const mh = canopySrc.height;
+  const satData = canopySrc.data;
   const hasMask = Boolean(mask && mask.length === mw * mh);
+  const hasWaterMask = Boolean(waterMask && waterMask.length === mw * mh);
+
+  if (hasWaterMask && waterMask) {
+    for (let cy = 0; cy < size; cy++) {
+      const y0 = Math.floor((cy * mh) / size);
+      const y1 = Math.max(y0 + 1, Math.floor(((cy + 1) * mh) / size));
+      for (let cx = 0; cx < size; cx++) {
+        const x0 = Math.floor((cx * mw) / size);
+        const x1 = Math.max(x0 + 1, Math.floor(((cx + 1) * mw) / size));
+        let hits = 0;
+        let cnt = 0;
+        for (let sy = y0; sy < y1; sy++) {
+          const row = sy * mw;
+          for (let sx = x0; sx < x1; sx++) {
+            if (waterMask[row + sx]) hits++;
+            cnt++;
+          }
+        }
+        if (cnt > 0 && hits * 2 >= cnt) waterCells[cy * size + cx] = 1;
+      }
+    }
+  }
+
+  // Fast 1-pass dilation (3-cell halo) marking cells near water (for oasis/riparian shrubs in arid regions)
+  const nearWater = new Uint8Array(total);
+  if (isArid || isSemiArid) {
+    for (let cy = 0; cy < size; cy++) {
+      for (let cx = 0; cx < size; cx++) {
+        const idx = cy * size + cx;
+        if (!waterCells[idx]) continue;
+        for (let dy = -3; dy <= 3; dy++) {
+          const ny = cy + dy;
+          if (ny < 0 || ny >= size) continue;
+          for (let dx = -3; dx <= 3; dx++) {
+            const nx = cx + dx;
+            if (nx < 0 || nx >= size) continue;
+            if (dx * dx + dy * dy <= 10) nearWater[ny * size + nx] = 1;
+          }
+        }
+      }
+    }
+  }
 
   for (let cy = 0; cy < size; cy++) {
     const y0 = Math.floor((cy * mh) / size);
@@ -364,7 +420,7 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
       const standNoise = fbm2D(gnx * 9.5, gny * 9.5, 3, 4103);
       const clearingNoise = fbm2D(gnx * 16.0, gny * 16.0, 3, 4211);
 
-      // Satellite forest likelihood
+      // Satellite forest likelihood from PRE-NATURALIZE imagery
       let satCanopy = 0;
       const isGreenish = g >= r * 0.93 && g >= b * 1.03 && sat > 0.07;
       if (isGreenish && exg > 4) {
@@ -376,32 +432,54 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
         if (lum > 106 && texStd < 6.5) satCanopy *= 0.35;
       }
 
+      if (satCanopy > 0.22 && !isRewilded) realCanopyCell[idx] = 1;
+
       let d = satCanopy;
-      let shrub = isGreenish ? clamp(0.22 + (1 - satCanopy) * 0.35, 0.1, 0.65) : 0.06;
+      let shrub = isGreenish ? clamp(0.22 + (1 - satCanopy) * 0.35, 0.1, 0.65) : isArid ? 0.0 : 0.06;
 
       // OSM woodland overlay
       if (osmWood[idx] === 1) {
-        d = Math.max(d, 0.72 + standNoise * 0.24);
+        realCanopyCell[idx] = 1;
+        d = Math.max(d, isArid ? 0.14 + standNoise * 0.12 : 0.72 + standNoise * 0.24);
       } else if (osmWood[idx] === 2) {
-        d = Math.max(d * 0.6, 0.18 + standNoise * 0.22);
-        shrub = Math.max(shrub, 0.68);
+        d = Math.max(d * 0.6, isArid ? 0.05 + standNoise * 0.08 : 0.18 + standNoise * 0.22);
+        shrub = Math.max(shrub, isArid ? 0.28 : 0.68);
       }
 
-      // Rewilded fields/towns start as scrubby meadow rather than solid forest
-      if (isRewilded && osmWood[idx] !== 1) {
-        d = clamp(0.08 + standNoise * 0.18, 0.04, 0.28);
-        shrub = clamp(0.38 + clearingNoise * 0.42, 0.28, 0.85);
+      // Gate by regional biome:
+      // - In arid regions: NO dense forest! Only sparse oasis/riparian trees/shrubs near water or explicit OSM wood.
+      if (isArid) {
+        if (osmWood[idx] === 1) {
+          d = Math.min(d, 0.18);
+          shrub = Math.min(Math.max(shrub, 0.20), 0.42);
+        } else if (nearWater[idx] && isGreenish && !isRewilded) {
+          d = clamp(satCanopy * 0.18, 0, 0.14);
+          shrub = clamp(0.18 + standNoise * 0.22, 0.12, 0.38);
+        } else {
+          d = 0;
+          shrub = nearWater[idx] ? clamp(0.10 + standNoise * 0.16, 0.06, 0.24) : 0;
+        }
+      } else if (isRewilded && osmWood[idx] !== 1) {
+        // Rewilded fields/towns in semi-arid stay open dry scrub unless bordered by real woodland;
+        // temperate/boreal start as sparse scrubby meadow.
+        if (isSemiArid) {
+          d = 0;
+          shrub = clamp(0.12 + clearingNoise * 0.22, 0.08, 0.34);
+        } else {
+          d = clamp(0.08 + standNoise * 0.18, 0.04, 0.28);
+          shrub = clamp(0.38 + clearingNoise * 0.42, 0.28, 0.85);
+        }
       }
 
       // Natural clearings inside dense stands (organic glades)
-      if (d > 0.45 && clearingNoise < 0.22 && osmWood[idx] !== 1) {
+      if (!isArid && d > 0.45 && clearingNoise < 0.22 && osmWood[idx] !== 1) {
         const gladeFade = clearingNoise / 0.22;
         d *= 0.15 + gladeFade * 0.65;
         shrub = Math.max(shrub, 0.58 * (1 - gladeFade));
       }
 
-      // Aspect & valley modifiers
-      if (d > 0.06) {
+      // Aspect & valley modifiers (only in vegetated biomes)
+      if (!isArid && d > 0.06) {
         d += northFacing * 0.10 + valley * 0.12;
       }
 
@@ -420,8 +498,8 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
         shrub = Math.max(shrub, (1 - treeFade) * 0.55) * clamp(1 - (altRatio - 0.94) / 0.06, 0, 1);
       }
 
-      rawDensity[idx] = clamp(d, 0, 1);
-      shrubDensity[idx] = Math.round(clamp(shrub, 0, 1) * 255);
+      rawDensity[idx] = clamp(d, 0, isArid ? 0.18 : 1);
+      shrubDensity[idx] = Math.round(clamp(shrub, 0, isArid ? 0.42 : 1) * 255);
 
       // Species selection by altitude + temperature/aspect + coherent stand noise
       let sp: ForestSpeciesCode = SPECIES_NONE;
@@ -463,6 +541,7 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
 
       let nSum = 0;
       let nCnt = 0;
+      let realNeighborHits = 0;
       let coniferVotes = 0;
       let broadVotes = 0;
       for (let dy = -3; dy <= 3; dy++) {
@@ -475,14 +554,15 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
           const ni = ny * size + nx;
           nSum += rawDensity[ni];
           nCnt++;
+          if (realCanopyCell[ni]) realNeighborHits++;
           if (species[ni] === SPECIES_CONIFER) coniferVotes++;
           else if (species[ni] === SPECIES_BROADLEAF) broadVotes++;
         }
       }
       const avgNeighbor = nCnt > 0 ? nSum / nCnt : 0;
 
-      // If a rewilded clearing sits surrounded by dense natural woods, forest encroaches naturally
-      if (rewildedCell[idx] && avgNeighbor > 0.44) {
+      // Only bleed forest into rewilded openings in vegetated regional biomes adjacent to real woodland
+      if (!isArid && rewildedCell[idx] && avgNeighbor > 0.44 && realNeighborHits >= 8) {
         const bled = Math.max(rawDensity[idx], avgNeighbor * 0.78);
         smoothDensity[idx] = bled;
         if (species[idx] === SPECIES_NONE) {
@@ -490,9 +570,9 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
         }
       }
 
-      // Irregular forest edges get extra undergrowth shrubs
+      // Irregular forest edges get extra undergrowth shrubs (vegetated biomes only)
       const curD = smoothDensity[idx];
-      if (curD >= 0.14 && curD <= 0.48 && avgNeighbor > 0.35) {
+      if (!isArid && curD >= 0.14 && curD <= 0.48 && avgNeighbor > 0.35) {
         const edgeShrub = Math.min(255, Math.max(shrubDensity[idx], Math.round((0.55 + (0.48 - curD)) * 230)));
         shrubDensity[idx] = edgeShrub;
       }
@@ -634,8 +714,9 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
       const yaw = varA * Math.PI * 2;
 
       if (band === 'mid') {
-        const clumpH = sample.heightM * (0.95 + varB * 0.45);
-        const clumpW = clumpH * (1.25 + varA * 0.45);
+        // Clamp clump card size so oversized billboards never dominate or slice near the camera
+        const clumpH = clamp(sample.heightM * (0.85 + varB * 0.32), 6, 28);
+        const clumpW = Math.min(clumpH * 1.45, clumpH * (1.05 + varA * 0.35));
         out.push({
           wx,
           wz,
@@ -647,16 +728,17 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
           isUndergrowth: false,
         });
       } else {
-        const treeH = sample.heightM * (0.72 + varB * 0.56);
+        const maxH = sample.species === SPECIES_DWARF_PINE ? 7.5 : 32;
+        const treeH = clamp(sample.heightM * (0.72 + varB * 0.52), 3, maxH);
         const widthRatio =
           sample.species === SPECIES_CONIFER
             ? 0.48
             : sample.species === SPECIES_DWARF_PINE
-              ? 1.08
+              ? 1.02
               : sample.species === SPECIES_BIRCH
                 ? 0.62
                 : 0.78;
-        const treeW = treeH * widthRatio * (0.86 + varA * 0.28);
+        const treeW = Math.min(treeH * 1.15, treeH * widthRatio * (0.86 + varA * 0.24));
         const trunkRadiusM = sample.species === SPECIES_DWARF_PINE
           ? 0.16
           : clamp(treeH * 0.022, 0.22, 0.62);
@@ -674,12 +756,14 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
 
         // Forest-floor fern/shrub cluster tucked next to broadleaf/mixed trunks
         if (sample.shrubDensity > 0.28 && varB > 0.62 && out.length < maxInstances) {
+          const shH = clamp(1.2 + varA * 1.2, 0.8, 2.6);
+          const shW = Math.min(shH * 1.45, 1.5 + varA * 1.2);
           out.push({
             wx: wx + (jx - 0.5) * 1.4,
             wz: wz + (jz - 0.5) * 1.4,
             species: sample.species,
-            heightM: 1.2 + varA * 1.2,
-            widthM: 1.7 + varA * 1.3,
+            heightM: shH,
+            widthM: shW,
             trunkRadiusM: 0,
             yaw: (yaw + 1.1) % (Math.PI * 2),
             isUndergrowth: true,

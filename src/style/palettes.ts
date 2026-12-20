@@ -47,6 +47,17 @@ export const EARTHY_TERRAIN_PALETTE: ReadonlyArray<RGB> = [
   [88, 88, 84],
   [110, 108, 100],
   [132, 128, 118],
+  // Arid desert sand, dust, pale ochre & limestone (luminance ~110-180)
+  [116, 102, 78],
+  [132, 116, 88],
+  [144, 128, 96],
+  [156, 138, 106],
+  [164, 146, 112],
+  [172, 154, 118],
+  [180, 162, 126],
+  [186, 170, 138],
+  [150, 138, 114],
+  [168, 156, 132],
   // Muted dusty snow / limestone highlights (never pure white)
   [154, 150, 140],
   [178, 174, 164],

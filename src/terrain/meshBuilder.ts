@@ -40,7 +40,7 @@ export function buildChunkGeometry(
   skirtDepthM: number,
   reliefScale: number,
   baseElevation: number,
-  riverCarveFn?: (wx: number, wz: number) => number,
+  riverCarveFn?: (wx: number, wz: number, baseH?: number) => number,
   options?: ChunkBuildOptions,
 ): ChunkMeshResult {
   const stride = segments + 1;
@@ -60,7 +60,7 @@ export function buildChunkGeometry(
     if (riverCarveFn) {
       const wx = minX + ix * cellSize;
       const wz = minZ + iz * cellSize;
-      h -= riverCarveFn(wx, wz);
+      h -= riverCarveFn(wx, wz, h);
     }
     return h;
   };

@@ -22,7 +22,7 @@ export const GROUND_BIOME_PRESETS: Record<GroundBiomeId, GroundBiomePreset> = {
   gravel: { baseRgb: [58, 56, 52], accentRgb: [116, 112, 102], seed: 103, speckleChance: 0.76, useStonePalette: true },
   snow: { baseRgb: [122, 124, 120], accentRgb: [176, 174, 164], seed: 137, speckleChance: 0.96 },
   rock: { baseRgb: [48, 48, 44], accentRgb: [104, 100, 92], seed: 163, speckleChance: 0.88, useStonePalette: true },
-  sand: { baseRgb: [96, 82, 56], accentRgb: [136, 118, 82], seed: 191, speckleChance: 0.9 },
+  sand: { baseRgb: [128, 114, 84], accentRgb: [176, 158, 122], seed: 191, speckleChance: 0.88 },
 };
 
 /** Samples a single pixel from a procedural ground preset (tileable over `size`). */

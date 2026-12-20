@@ -18,6 +18,7 @@ export interface HudCallbacks {
   onToggleTuning: () => void;
   onCycleShadows: () => void;
   onToggleCarve: () => void;
+  onToggleWater3d: () => void;
   onToggleHeadBob: () => void;
   onToggleAutoQuality: () => void;
   onResetQuality: () => void;
@@ -50,6 +51,7 @@ export class HudOverlay {
   private readonly snapBtn: HTMLButtonElement;
   private readonly shadowBtn: HTMLButtonElement;
   private readonly carveBtn: HTMLButtonElement;
+  private readonly waterBtn: HTMLButtonElement;
   private readonly natBtn: HTMLButtonElement;
   private readonly roadsBtn: HTMLButtonElement;
   private readonly bldsBtn: HTMLButtonElement;
@@ -162,7 +164,8 @@ export class HudOverlay {
     this.modeBtn = this.makeBtn('Mode: Terrain [M]', 'Switch between real terrain and diorama', cb.onToggleMode);
     this.snapBtn = this.makeBtn('Snap: OFF [V]', 'Toggle PS1 vertex snapping and affine warping', cb.onToggleSnapAffine);
     this.shadowBtn = this.makeBtn('Shd: BLOB', 'Cycle shadows OFF / BLOB / REAL', cb.onCycleShadows);
-    this.carveBtn = this.makeBtn('Carve: OFF', 'Toggle OSM river canyon carving', cb.onToggleCarve);
+    this.carveBtn = this.makeBtn('Carve: ON', 'Toggle water and river carving', cb.onToggleCarve);
+    this.waterBtn = this.makeBtn('WTR: ON', 'Toggle 3D water surfaces', cb.onToggleWater3d);
     this.natBtn = this.makeBtn('Nat: ON [G]', 'Toggle artificial/cloud removal from satellite tiles', cb.onToggleNaturalize);
     this.roadsBtn = this.makeBtn('Rds: OFF', 'Toggle 3D paved OSM roads and street lamps', cb.onToggleRoads3d);
     this.bldsBtn = this.makeBtn('Bld: OFF', 'Toggle 3D OSM buildings and chimney smoke', cb.onToggleBuildings3d);
@@ -174,7 +177,7 @@ export class HudOverlay {
     const resetQBtn = this.makeBtn('Reset Q', 'Reset quality fallback', cb.onResetQuality);
     const fpsBtn = this.makeBtn('FPS [O]', 'Toggle FPS readout', cb.onToggleFps);
     btnRow.append(
-      this.modeBtn, this.snapBtn, this.shadowBtn, this.carveBtn, this.natBtn, this.roadsBtn, this.bldsBtn,
+      this.modeBtn, this.snapBtn, this.shadowBtn, this.carveBtn, this.waterBtn, this.natBtn, this.roadsBtn, this.bldsBtn,
       this.bobBtn, this.audioBtn, this.debugBtn, tuneBtn, this.qualityBtn, resetQBtn, fpsBtn,
     );
 
@@ -325,6 +328,10 @@ export class HudOverlay {
   setCarveLabel(on: boolean): void {
     this.carveBtn.textContent = on ? 'Carve: ON' : 'Carve: OFF';
     this.carveBtn.classList.toggle('text-[#e8be78]', on);
+  }
+  setWater3dLabel(on: boolean): void {
+    this.waterBtn.textContent = on ? 'WTR: ON' : 'WTR: OFF';
+    this.waterBtn.classList.toggle('text-[#e8be78]', on);
   }
   setNaturalizeLabel(on: boolean): void {
     this.natBtn.textContent = on ? 'Nat: ON [G]' : 'Nat: OFF [G]';

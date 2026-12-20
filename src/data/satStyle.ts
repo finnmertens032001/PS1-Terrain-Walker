@@ -18,6 +18,44 @@ export interface SatNeighbors {
   east?: RgbaImage;
 }
 
+export type SatEdgeSide = keyof SatNeighbors;
+
+/**
+ * Extracts the single bordering pixel row/column of a neighbor tile that touches
+ * the target tile edge, so workers only receive ~2-4 KB instead of multi-MB tiles.
+ */
+export function extractEdgeStrip(src: RgbaImage, side: SatEdgeSide, outSize?: number): RgbaImage {
+  if (side === 'north' || side === 'south') {
+    const sy = side === 'north'
+      ? (outSize
+        ? Math.min(src.height - 1, Math.floor(((Math.max(16, Math.round(outSize)) - 1) * src.height) / Math.max(16, Math.round(outSize))))
+        : src.height - 1)
+      : 0;
+    const rowLen = src.width * 4;
+    const start = sy * rowLen;
+    return {
+      width: src.width,
+      height: 1,
+      data: new Uint8ClampedArray(src.data.subarray(start, start + rowLen)),
+    };
+  }
+  const sx = side === 'west'
+    ? (outSize
+      ? Math.min(src.width - 1, Math.floor(((Math.max(16, Math.round(outSize)) - 1) * src.width) / Math.max(16, Math.round(outSize))))
+      : src.width - 1)
+    : 0;
+  const data = new Uint8ClampedArray(src.height * 4);
+  for (let y = 0; y < src.height; y++) {
+    const si = (y * src.width + sx) * 4;
+    const di = y * 4;
+    data[di] = src.data[si];
+    data[di + 1] = src.data[si + 1];
+    data[di + 2] = src.data[si + 2];
+    data[di + 3] = src.data[si + 3];
+  }
+  return { width: 1, height: src.height, data };
+}
+
 function sampleStylizedRgb(
   src: RgbaImage,
   outX: number,

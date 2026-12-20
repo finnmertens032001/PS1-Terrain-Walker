@@ -10,10 +10,17 @@
 import * as THREE from 'three';
 import type { AppConfig } from '../config';
 import type { TileCoord, WorldOrigin } from '../core/geo';
-import { tileBoundsWorld, tileKey } from '../core/geo';
+import { tileBoundsWorld, tileKey, tileToLatLon, worldToTile } from '../core/geo';
+import type { PerfTracker } from '../core/perfLog';
 import { LruCache } from '../data/cache';
-import { createFallbackDemTile, fetchDemTile } from '../data/elevation';
+import { createFallbackDemTile, fetchDemTile, sampleDemContinuous } from '../data/elevation';
 import { PriorityFetchQueue } from '../data/fetcher';
+import {
+  REGIONAL_BIOME_ZOOM,
+  RegionalBiomeCache,
+  fallbackRegionalBiomeFromLat,
+  type RegionalBiomeId,
+} from '../data/regionalBiome';
 import {
   childTilesFor,
   createBrowserImageDecoder,
@@ -28,16 +35,32 @@ import {
   type NaturalizeStats,
 } from '../data/naturalize';
 import type { NaturalizeWorkerRequest, NaturalizeWorkerResponse } from '../data/naturalizeWorker';
-import { stylizeSatelliteBuffer, type SatNeighbors } from '../data/satStyle';
+import { extractEdgeStrip, stylizeSatelliteBuffer, type SatNeighbors } from '../data/satStyle';
 import type { DemTile, ImageDecoder, OsmChunkData, RgbaImage } from '../data/types';
 import { EARTHY_TERRAIN_PALETTE } from '../style/palettes';
 import type { PsxSharedUniforms } from '../style/psxShaderChunks';
-import { computeForestField, FOREST_FIELD_SIZE, type ForestField } from '../world/forestField';
+import {
+  computeForestField,
+  FOREST_FIELD_SIZE,
+  type ForestField,
+  type ForestFieldOptions,
+} from '../world/forestField';
 import type { HeightSampler } from './heightSampler';
 import type { LodLevel } from './lod';
 import { planChunkRing } from './lod';
 import { buildChunkGeometry, type EdgeNeighborSegments } from './meshBuilder';
 import { createTerrainMaterial } from './terrainShader';
+
+export function chebyshevTileDistance(a: TileCoord, b: TileCoord): number {
+  const maxTiles = Math.pow(2, a.z);
+  let dx = Math.abs(a.x - b.x);
+  if (dx > maxTiles * 0.5) dx = maxTiles - dx;
+  const dy = Math.abs(a.y - b.y);
+  return Math.max(dx, dy);
+}
+
+const MAX_NATURALIZE_IN_FLIGHT = 2;
+const RENAT_DEBOUNCE_MS = 300;
 
 interface CachedCleanEntry {
   sig: string;
@@ -54,16 +77,21 @@ interface LoadedChunk {
   satHiRes: RgbaImage | null;
   satClean: RgbaImage;
   natMask: Uint8Array | null;
+  waterMask: Uint8Array | null;
   natStats: NaturalizeStats | null;
+  regionalBiome: RegionalBiomeId;
   satStyled: RgbaImage;
   osm?: OsmChunkData;
   forestField: ForestField;
   forestDensityTex: THREE.DataTexture;
+  waterBedTex: THREE.DataTexture;
+  beachTex: THREE.DataTexture;
   texture: THREE.DataTexture;
   material: THREE.MeshLambertMaterial;
   mesh: THREE.Mesh;
   triangles: number;
   natEpoch: number;
+  z15Done: boolean;
 }
 
 export interface ChunkReadyInfo {
@@ -74,7 +102,9 @@ export interface ChunkReadyInfo {
   activeImage: RgbaImage;
   styled: RgbaImage;
   mask: Uint8Array | null;
+  waterMask: Uint8Array | null;
   stats: NaturalizeStats | null;
+  regionalBiome: RegionalBiomeId;
   forestField: ForestField;
 }
 
@@ -86,13 +116,27 @@ export interface ChunkTextureUpdateInfo {
   activeImage: RgbaImage;
   styled: RgbaImage;
   mask: Uint8Array | null;
+  waterMask: Uint8Array | null;
   stats: NaturalizeStats | null;
+  regionalBiome: RegionalBiomeId;
   forestField: ForestField;
 }
 
 interface PendingWorkerJob {
-  resolve: (res: NaturalizeResult) => void;
+  resolve: (res: NaturalizeWorkerResponse) => void;
   reject: (err: Error) => void;
+}
+
+interface PendingNatTask {
+  key: string;
+  tile: TileCoord;
+  start: () => void;
+}
+
+interface DebouncedRenat {
+  timer: number;
+  notifyNeighbors: boolean;
+  ver: number;
 }
 
 export class ChunkManager {
@@ -109,12 +153,21 @@ export class ChunkManager {
   private readonly satRawCache = new LruCache<RgbaImage>(96);
   private readonly satZ15Cache = new LruCache<RgbaImage>(256);
   private readonly satCleanCache = new LruCache<CachedCleanEntry>(96);
+  private readonly regionalBiomeCache = new RegionalBiomeCache(REGIONAL_BIOME_ZOOM);
   private readonly chunks = new Map<string, LoadedChunk>();
+  private readonly rebuildQueue = new Set<string>();
+  private readonly restyleQueue = new Set<string>();
+  private readonly restyleInFlight = new Set<string>();
+  private readonly restyleDirtyWhileInFlight = new Set<string>();
   private readonly inFlight = new Set<string>();
   private readonly inFlightZ15 = new Map<string, string[]>();
   private readonly prevLods = new Map<string, LodLevel>();
+  private readonly renatDebounce = new Map<string, DebouncedRenat>();
+  private readonly natPendingQueue: PendingNatTask[] = [];
+  private natInFlight = 0;
   private cfg: AppConfig;
   private origin: WorldOrigin | null = null;
+  private currentPlayerTile: TileCoord | null = null;
   private baseElevation = 0;
   private hasBaseElevation = false;
   private lastFallbackRetryMs = 0;
@@ -125,7 +178,8 @@ export class ChunkManager {
   private onReadyCb?: (info: ChunkReadyInfo) => void;
   private onTextureUpdatedCb?: (info: ChunkTextureUpdateInfo) => void;
   private onDisposeCb?: (key: string) => void;
-  private riverCarveProvider?: (key: string) => ((wx: number, wz: number) => number) | undefined;
+  private riverCarveProvider?: (key: string) => ((wx: number, wz: number, baseH?: number) => number) | undefined;
+  private perfTracker: PerfTracker | null = null;
   private originVersion = 0;
   private totalTriangles = 0;
   private natQueue: Array<() => void> = [];
@@ -134,6 +188,9 @@ export class ChunkManager {
   private workerDisabled = false;
   private nextJobId = 1;
   private readonly workerJobs = new Map<number, PendingWorkerJob>();
+  private readonly WATER_BED_SIZE = 64;
+  private readonly BEACH_TEX_SIZE = 64;
+  private lastSampleChunk: LoadedChunk | null = null;
 
   constructor(
     scene: THREE.Scene,
@@ -169,8 +226,26 @@ export class ChunkManager {
     this.onDisposeCb = cb;
   }
 
-  setRiverCarveProvider(fn: (key: string) => ((wx: number, wz: number) => number) | undefined): void {
+  setRiverCarveProvider(fn: (key: string) => ((wx: number, wz: number, baseH?: number) => number) | undefined): void {
     this.riverCarveProvider = fn;
+  }
+
+  setPerfTracker(tracker: PerfTracker | null): void {
+    this.perfTracker = tracker;
+  }
+
+  isWorkPending(): boolean {
+    return (
+      this.inFlight.size > 0 ||
+      this.inFlightZ15.size > 0 ||
+      this.renatDebounce.size > 0 ||
+      this.natPendingQueue.length > 0 ||
+      this.natInFlight > 0 ||
+      this.restyleQueue.size > 0 ||
+      this.restyleInFlight.size > 0 ||
+      this.rebuildQueue.size > 0 ||
+      this.workerJobs.size > 0
+    );
   }
 
   getChunkData(key: string): {
@@ -179,7 +254,9 @@ export class ChunkManager {
     satRaw: RgbaImage;
     satActive: RgbaImage;
     mask: Uint8Array | null;
+    waterMask: Uint8Array | null;
     stats: NaturalizeStats | null;
+    regionalBiome: RegionalBiomeId;
     forestField: ForestField;
   } | null {
     const c = this.chunks.get(key);
@@ -190,29 +267,181 @@ export class ChunkManager {
           satRaw: this.getSourceImage(c),
           satActive: this.getActiveImage(c),
           mask: this.cfg.ENABLE_NATURALIZE ? c.natMask : null,
+          waterMask: c.waterMask,
           stats: this.cfg.ENABLE_NATURALIZE ? c.natStats : null,
+          regionalBiome: c.regionalBiome,
           forestField: c.forestField,
         }
       : null;
   }
 
-  private buildChunkForestField(
-    tile: TileCoord,
-    activeImage: RgbaImage,
-    dem: DemTile,
-    mask: Uint8Array | null,
-    osm?: OsmChunkData,
-  ): ForestField {
-    return computeForestField({
-      tile,
-      satActive: activeImage,
-      dem,
-      treeLineM: this.cfg.TREE_LINE_M,
-      mask: this.cfg.ENABLE_NATURALIZE ? mask : null,
-      osm,
-      excludeRoads: this.cfg.ENABLE_OSM_ROADS_3D,
-      excludeBuildings: this.cfg.ENABLE_OSM_BUILDINGS_3D,
-    });
+  /** Samples pre-carve elevation directly from raw DEM so water levels never chase carving. */
+  sampleBaseElevationAt(wx: number, wz: number): number | null {
+    if (!this.origin) return null;
+    const relief = this.cfg.ENABLE_RELIEF_BOOST ? this.cfg.RELIEF_BOOST_SCALE : 1.0;
+    const cached = this.lastSampleChunk;
+    if (cached && this.chunks.get(cached.key) === cached) {
+      const b = tileBoundsWorld(cached.tile, this.origin);
+      if (wx >= b.minX && wx <= b.minX + b.sizeM && wz >= b.minZ && wz <= b.minZ + b.sizeM) {
+        const u = (wx - b.minX) / b.sizeM;
+        const v = (wz - b.minZ) / b.sizeM;
+        const rawH = sampleDemContinuous(cached.dem, u, v, (dx, dy) => this.getNeighborDem(cached.tile, dx, dy));
+        return this.baseElevation + (rawH - this.baseElevation) * relief;
+      }
+    }
+    for (const c of this.chunks.values()) {
+      const b = tileBoundsWorld(c.tile, this.origin);
+      if (wx >= b.minX && wx <= b.minX + b.sizeM && wz >= b.minZ && wz <= b.minZ + b.sizeM) {
+        this.lastSampleChunk = c;
+        const u = (wx - b.minX) / b.sizeM;
+        const v = (wz - b.minZ) / b.sizeM;
+        const rawH = sampleDemContinuous(c.dem, u, v, (dx, dy) => this.getNeighborDem(c.tile, dx, dy));
+        return this.baseElevation + (rawH - this.baseElevation) * relief;
+      }
+    }
+    return null;
+  }
+
+  /** Estimates pre-carve terrain slope in degrees via finite differences. */
+  sampleBaseSlopeDegAt(wx: number, wz: number): number {
+    const step = 4.0;
+    const hL = this.sampleBaseElevationAt(wx - step, wz);
+    const hR = this.sampleBaseElevationAt(wx + step, wz);
+    const hD = this.sampleBaseElevationAt(wx, wz - step);
+    const hU = this.sampleBaseElevationAt(wx, wz + step);
+    if (hL === null || hR === null || hD === null || hU === null) return 0;
+    const dx = (hR - hL) / (2 * step);
+    const dz = (hU - hD) / (2 * step);
+    const grad = Math.hypot(dx, dz);
+    return Math.atan(grad) * (180 / Math.PI);
+  }
+
+  updateChunkWaterBed(key: string, maskBuf: Uint8Array | null): void {
+    const c = this.chunks.get(key);
+    if (!c) return;
+    const n = this.WATER_BED_SIZE;
+    const img = c.waterBedTex.image as { data: Uint8Array };
+    if (!maskBuf || maskBuf.length < n * n) {
+      img.data.fill(0);
+    } else {
+      // flipY=false: GL uv.y=1 (north) reads row n-1
+      for (let y = 0; y < n; y++) {
+        const srcOff = y * n;
+        const dstOff = (n - 1 - y) * n;
+        img.data.set(maskBuf.subarray(srcOff, srcOff + n), dstOff);
+      }
+    }
+    c.waterBedTex.needsUpdate = true;
+  }
+
+  private makeWaterBedTex(): THREE.DataTexture {
+    const buf = new Uint8Array(this.WATER_BED_SIZE * this.WATER_BED_SIZE);
+    const tex = new THREE.DataTexture(buf, this.WATER_BED_SIZE, this.WATER_BED_SIZE, THREE.RedFormat);
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    tex.unpackAlignment = 1;
+    tex.flipY = false;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  updateChunkBeach(key: string, rgbaBuf: Uint8Array | null): void {
+    const c = this.chunks.get(key);
+    if (!c) return;
+    const n = this.BEACH_TEX_SIZE;
+    const img = c.beachTex.image as { data: Uint8Array };
+    const rowBytes = n * 4;
+    if (!rgbaBuf || rgbaBuf.length < n * rowBytes) {
+      img.data.fill(0);
+    } else {
+      // flipY=false: GL uv.y=1 (north) reads row n-1
+      for (let y = 0; y < n; y++) {
+        const srcOff = y * rowBytes;
+        const dstOff = (n - 1 - y) * rowBytes;
+        img.data.set(rgbaBuf.subarray(srcOff, srcOff + rowBytes), dstOff);
+      }
+    }
+    c.beachTex.needsUpdate = true;
+  }
+
+  private makeBeachTex(): THREE.DataTexture {
+    const buf = new Uint8Array(this.BEACH_TEX_SIZE * this.BEACH_TEX_SIZE * 4);
+    const tex = new THREE.DataTexture(buf, this.BEACH_TEX_SIZE, this.BEACH_TEX_SIZE, THREE.RGBAFormat);
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    tex.unpackAlignment = 1;
+    tex.flipY = false;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  scheduleChunkRebuild(key: string): void {
+    if (this.chunks.has(key)) this.rebuildQueue.add(key);
+  }
+
+  scheduleChunkAndNeighborsRebuild(key: string, neighborFilter?: (dx: number, dy: number, nKey: string) => boolean): void {
+    const c = this.chunks.get(key);
+    if (!c) return;
+    this.rebuildQueue.add(key);
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const nKey = this.neighborTileKey(c.tile, dx, dy);
+        if (!nKey || !this.chunks.has(nKey)) continue;
+        if (neighborFilter && !neighborFilter(dx, dy, nKey)) continue;
+        this.rebuildQueue.add(nKey);
+      }
+    }
+  }
+
+  pumpRebuilds(maxPerFrame = 2, budgetMs = 4.0): void {
+    if (this.rebuildQueue.size === 0) return;
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    let built = 0;
+    for (const key of this.rebuildQueue) {
+      this.rebuildQueue.delete(key);
+      const c = this.chunks.get(key);
+      if (c) {
+        this.rebuildChunkGeometry(c, c.lod);
+        built++;
+        if (built >= maxPerFrame) break;
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (now - t0 >= budgetMs) break;
+      }
+    }
+    if (built > 0) this.recountTriangles();
+  }
+
+  private initialRegionalBiomeForTile(tile: TileCoord): RegionalBiomeId {
+    const cached = this.regionalBiomeCache.peekForChunk(tile);
+    if (cached) return cached.biome;
+    const nw = tileToLatLon(tile.x, tile.y, tile.z);
+    const se = tileToLatLon(tile.x + 1, tile.y + 1, tile.z);
+    return fallbackRegionalBiomeFromLat((nw.lat + se.lat) * 0.5).biome;
+  }
+
+  private fetchRegionalBiomeInBackground(key: string, tile: TileCoord, ver: number): void {
+    const cached = this.regionalBiomeCache.peekForChunk(tile);
+    if (cached) return;
+    void this.regionalBiomeCache
+      .getForChunk(tile, this.decoder)
+      .then((info) => {
+        if (ver !== this.originVersion) return;
+        const chunk = this.chunks.get(key);
+        if (!chunk || chunk.regionalBiome === info.biome) return;
+        chunk.regionalBiome = info.biome;
+        this.scheduleRenaturalize(key, false, RENAT_DEBOUNCE_MS);
+      })
+      .catch(() => {
+        // Fallback latitude biome already active
+      });
   }
 
   private writeForestDensityBuffer(dst: Uint8Array, field: ForestField, enabled: boolean): void {
@@ -244,20 +473,6 @@ export class ChunkManager {
     return tex;
   }
 
-  private updateChunkForest(chunk: LoadedChunk): void {
-    const field = this.buildChunkForestField(
-      chunk.tile,
-      this.getActiveImage(chunk),
-      chunk.dem,
-      chunk.natMask,
-      chunk.osm,
-    );
-    chunk.forestField = field;
-    const img = chunk.forestDensityTex.image as { data: Uint8Array };
-    this.writeForestDensityBuffer(img.data, field, this.cfg.ENABLE_DENSE_FOREST);
-    chunk.forestDensityTex.needsUpdate = true;
-  }
-
   private getSourceImage(c: LoadedChunk): RgbaImage {
     return c.satHiRes ?? c.satRaw;
   }
@@ -266,11 +481,11 @@ export class ChunkManager {
     return this.cfg.ENABLE_NATURALIZE ? c.satClean : this.getSourceImage(c);
   }
 
-  private naturalizeSig(src: RgbaImage, osm?: OsmChunkData): string {
+  private naturalizeSig(src: RgbaImage, regionalBiome: RegionalBiomeId, osm?: OsmChunkData): string {
     const osmTag = osm
       ? `osm:${osm.buildings.length}:${osm.roads.length}:${osm.water.length}:${osm.areas?.length ?? 0}:${osm.agricultural?.length ?? 0}:${osm.railways?.length ?? 0}`
       : 'no-osm';
-    return `res:${src.width}x${src.height}|${osmTag}|c:${this.cfg.NATURALIZE_CLOUD_STRENGTH.toFixed(2)}|u:${this.cfg.NATURALIZE_URBAN_STRENGTH.toFixed(2)}|fe:${this.cfg.ENABLE_NATURALIZE_FARMLAND ? 1 : 0}|fs:${this.cfg.NATURALIZE_FARMLAND_STRENGTH.toFixed(2)}|t:${this.cfg.TREE_LINE_M}`;
+    return `res:${src.width}x${src.height}|rb:${regionalBiome}|${osmTag}|c:${this.cfg.NATURALIZE_CLOUD_STRENGTH.toFixed(2)}|u:${this.cfg.NATURALIZE_URBAN_STRENGTH.toFixed(2)}|fe:${this.cfg.ENABLE_NATURALIZE_FARMLAND ? 1 : 0}|fs:${this.cfg.NATURALIZE_FARMLAND_STRENGTH.toFixed(2)}|t:${this.cfg.TREE_LINE_M}`;
   }
 
   private ensureWorker(): Worker | null {
@@ -279,12 +494,12 @@ export class ChunkManager {
     try {
       const w = new Worker(new URL('../data/naturalizeWorker.ts', import.meta.url), { type: 'module' });
       w.onmessage = (ev: MessageEvent<NaturalizeWorkerResponse>) => {
-        const { id, result, error } = ev.data;
-        const job = this.workerJobs.get(id);
+        const msg = ev.data;
+        const job = this.workerJobs.get(msg.id);
         if (!job) return;
-        this.workerJobs.delete(id);
-        if (result) job.resolve(result);
-        else job.reject(new Error(error ?? 'Naturalize worker failed'));
+        this.workerJobs.delete(msg.id);
+        if (msg.error) job.reject(new Error(msg.error));
+        else job.resolve(msg);
       };
       w.onerror = () => {
         // Gracefully fall back to yielded main-thread processing if Worker fails to load
@@ -302,14 +517,34 @@ export class ChunkManager {
     }
   }
 
+  private pumpNatQueue(): void {
+    while (this.natInFlight < MAX_NATURALIZE_IN_FLIGHT && this.natPendingQueue.length > 0) {
+      let bestIdx = 0;
+      if (this.currentPlayerTile && this.natPendingQueue.length > 1) {
+        let bestDist = chebyshevTileDistance(this.currentPlayerTile, this.natPendingQueue[0].tile);
+        for (let i = 1; i < this.natPendingQueue.length; i++) {
+          const d = chebyshevTileDistance(this.currentPlayerTile, this.natPendingQueue[i].tile);
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+          }
+        }
+      }
+      const next = this.natPendingQueue.splice(bestIdx, 1)[0];
+      this.natInFlight += 1;
+      next.start();
+    }
+  }
+
   private runNaturalizeAsync(
     key: string,
     tile: TileCoord,
     raw: RgbaImage,
     dem: DemTile,
+    regionalBiome: RegionalBiomeId,
     osm?: OsmChunkData,
   ): Promise<NaturalizeResult> {
-    const sig = this.naturalizeSig(raw, osm);
+    const sig = this.naturalizeSig(raw, regionalBiome, osm);
     const cached = this.satCleanCache.get(key);
     if (cached && cached.sig === sig) {
       return Promise.resolve(cached.result);
@@ -319,6 +554,7 @@ export class ChunkManager {
       tile,
       osm,
       dem,
+      regionalBiome,
       treeLineM: this.cfg.TREE_LINE_M,
       cloudStrength: this.cfg.NATURALIZE_CLOUD_STRENGTH,
       urbanStrength: this.cfg.NATURALIZE_URBAN_STRENGTH,
@@ -326,29 +562,43 @@ export class ChunkManager {
       farmlandStrength: this.cfg.NATURALIZE_FARMLAND_STRENGTH,
     };
 
-    const worker = this.ensureWorker();
-    if (worker) {
-      const id = this.nextJobId++;
-      // Clone pixel buffer so cached `raw` is never detached by Transferable postMessage
-      const imgCopy: RgbaImage = {
-        width: raw.width,
-        height: raw.height,
-        data: new Uint8ClampedArray(raw.data),
-      };
-      return new Promise<NaturalizeResult>((resolve, reject) => {
-        this.workerJobs.set(id, {
-          resolve: (res) => {
-            this.satCleanCache.set(key, { sig, result: res });
-            resolve(res);
-          },
-          reject,
-        });
-        const req: NaturalizeWorkerRequest = { id, image: imgCopy, opts };
-        worker.postMessage(req, [imgCopy.data.buffer]);
-      }).catch(() => this.runNaturalizeMainThread(key, sig, raw, opts));
-    }
+    return new Promise<NaturalizeResult>((resolve) => {
+      const start = () => {
+        const done = (res: NaturalizeResult) => {
+          this.natInFlight = Math.max(0, this.natInFlight - 1);
+          resolve(res);
+          this.pumpNatQueue();
+        };
 
-    return this.runNaturalizeMainThread(key, sig, raw, opts);
+        const worker = this.ensureWorker();
+        if (worker) {
+          const id = this.nextJobId++;
+          // Clone pixel buffer so cached `raw` is never detached by Transferable postMessage
+          const imgCopy: RgbaImage = {
+            width: raw.width,
+            height: raw.height,
+            data: new Uint8ClampedArray(raw.data),
+          };
+          new Promise<NaturalizeWorkerResponse>((resJob, rejJob) => {
+            this.workerJobs.set(id, { resolve: resJob, reject: rejJob });
+            const req: NaturalizeWorkerRequest = { id, kind: 'naturalize', image: imgCopy, opts };
+            worker.postMessage(req, [imgCopy.data.buffer]);
+          })
+            .then((msg) => {
+              if (!msg.result) throw new Error('Missing naturalize result');
+              this.satCleanCache.set(key, { sig, result: msg.result });
+              done(msg.result);
+            })
+            .catch(() => this.runNaturalizeMainThread(key, sig, raw, opts).then(done));
+          return;
+        }
+
+        this.runNaturalizeMainThread(key, sig, raw, opts).then(done);
+      };
+
+      this.natPendingQueue.push({ key, tile, start });
+      this.pumpNatQueue();
+    });
   }
 
   private runNaturalizeMainThread(
@@ -371,6 +621,188 @@ export class ChunkManager {
     });
   }
 
+  private runStylizeAsync(
+    key: string,
+    src: RgbaImage,
+    neighbors?: SatNeighbors,
+  ): Promise<RgbaImage> {
+    const perf = this.perfTracker;
+    const t0 = perf ? performance.now() : 0;
+    const finish = (styled: RgbaImage): RgbaImage => {
+      if (perf) perf.recordStylize(key, performance.now() - t0);
+      return styled;
+    };
+
+    const worker = this.ensureWorker();
+    if (worker) {
+      const id = this.nextJobId++;
+      const imgCopy: RgbaImage = {
+        width: src.width,
+        height: src.height,
+        data: new Uint8ClampedArray(src.data),
+      };
+      const transfer: Transferable[] = [imgCopy.data.buffer];
+      const strips: SatNeighbors | undefined = neighbors ? {} : undefined;
+      if (neighbors && strips) {
+        const outSize = this.cfg.SAT_TEX_SIZE;
+        if (neighbors.north) {
+          strips.north = extractEdgeStrip(neighbors.north, 'north', outSize);
+          transfer.push(strips.north.data.buffer);
+        }
+        if (neighbors.south) {
+          strips.south = extractEdgeStrip(neighbors.south, 'south', outSize);
+          transfer.push(strips.south.data.buffer);
+        }
+        if (neighbors.west) {
+          strips.west = extractEdgeStrip(neighbors.west, 'west', outSize);
+          transfer.push(strips.west.data.buffer);
+        }
+        if (neighbors.east) {
+          strips.east = extractEdgeStrip(neighbors.east, 'east', outSize);
+          transfer.push(strips.east.data.buffer);
+        }
+      }
+      return new Promise<NaturalizeWorkerResponse>((resolve, reject) => {
+        this.workerJobs.set(id, { resolve, reject });
+        const req: NaturalizeWorkerRequest = {
+          id,
+          kind: 'stylize',
+          image: imgCopy,
+          outSize: this.cfg.SAT_TEX_SIZE,
+          ditherStrength: this.cfg.SAT_DITHER_STRENGTH,
+          desaturate: this.cfg.SAT_DESATURATE,
+          neighbors: strips,
+        };
+        worker.postMessage(req, transfer);
+      })
+        .then((msg) => {
+          if (!msg.styled) throw new Error('Missing stylize result');
+          return finish(msg.styled);
+        })
+        .catch(() =>
+          finish(
+            stylizeSatelliteBuffer(
+              src,
+              this.cfg.SAT_TEX_SIZE,
+              EARTHY_TERRAIN_PALETTE,
+              this.cfg.SAT_DITHER_STRENGTH,
+              this.cfg.SAT_DESATURATE,
+              neighbors,
+            ),
+          ),
+        );
+    }
+
+    return new Promise<RgbaImage>((resolve) => {
+      this.scheduleWork(() => {
+        resolve(
+          finish(
+            stylizeSatelliteBuffer(
+              src,
+              this.cfg.SAT_TEX_SIZE,
+              EARTHY_TERRAIN_PALETTE,
+              this.cfg.SAT_DITHER_STRENGTH,
+              this.cfg.SAT_DESATURATE,
+              neighbors,
+            ),
+          ),
+        );
+      });
+    });
+  }
+
+  private runForestAsync(
+    key: string,
+    tile: TileCoord,
+    satRaw: RgbaImage,
+    activeImage: RgbaImage,
+    dem: DemTile,
+    mask: Uint8Array | null,
+    waterMask: Uint8Array | null,
+    regionalBiome: RegionalBiomeId,
+    osm?: OsmChunkData,
+  ): Promise<ForestField> {
+    const perf = this.perfTracker;
+    const t0 = perf ? performance.now() : 0;
+    const finish = (field: ForestField): ForestField => {
+      if (perf) perf.recordForest(key, performance.now() - t0);
+      return field;
+    };
+
+    const opts: ForestFieldOptions = {
+      tile,
+      satRaw,
+      satActive: activeImage,
+      dem,
+      treeLineM: this.cfg.TREE_LINE_M,
+      mask: this.cfg.ENABLE_NATURALIZE ? mask : null,
+      waterMask,
+      regionalBiome,
+      osm,
+      excludeRoads: this.cfg.ENABLE_OSM_ROADS_3D,
+      excludeBuildings: this.cfg.ENABLE_OSM_BUILDINGS_3D,
+    };
+
+    const worker = this.ensureWorker();
+    if (worker) {
+      const id = this.nextJobId++;
+      const activeCopy: RgbaImage = {
+        width: activeImage.width,
+        height: activeImage.height,
+        data: new Uint8ClampedArray(activeImage.data),
+      };
+      const transfer: Transferable[] = [activeCopy.data.buffer];
+      let rawCopy: RgbaImage | undefined;
+      if (satRaw === activeImage) {
+        rawCopy = activeCopy;
+      } else {
+        rawCopy = {
+          width: satRaw.width,
+          height: satRaw.height,
+          data: new Uint8ClampedArray(satRaw.data),
+        };
+        transfer.push(rawCopy.data.buffer);
+      }
+      const demCopy: DemTile = {
+        ...dem,
+        heights: new Float32Array(dem.heights),
+      };
+      transfer.push(demCopy.heights.buffer);
+      const maskCopy = opts.mask ? new Uint8Array(opts.mask) : null;
+      if (maskCopy) transfer.push(maskCopy.buffer);
+      const waterCopy = waterMask ? new Uint8Array(waterMask) : null;
+      if (waterCopy) transfer.push(waterCopy.buffer);
+
+      return new Promise<NaturalizeWorkerResponse>((resolve, reject) => {
+        this.workerJobs.set(id, { resolve, reject });
+        const req: NaturalizeWorkerRequest = {
+          id,
+          kind: 'forest',
+          opts: {
+            ...opts,
+            satActive: activeCopy,
+            satRaw: rawCopy,
+            dem: demCopy,
+            mask: maskCopy,
+            waterMask: waterCopy,
+          },
+        };
+        worker.postMessage(req, transfer);
+      })
+        .then((msg) => {
+          if (!msg.forest) throw new Error('Missing forest result');
+          return finish(msg.forest);
+        })
+        .catch(() => finish(computeForestField(opts)));
+    }
+
+    return new Promise<ForestField>((resolve) => {
+      this.scheduleWork(() => {
+        resolve(finish(computeForestField(opts)));
+      });
+    });
+  }
+
   private scheduleWork(fn: () => void): void {
     this.natQueue.push(fn);
     if (this.natScheduled) return;
@@ -387,39 +819,67 @@ export class ChunkManager {
     window.setTimeout(pump, 0);
   }
 
+  private scheduleRenaturalize(key: string, notifyNeighbors: boolean, delayMs = RENAT_DEBOUNCE_MS): void {
+    const ver = this.originVersion;
+    const prev = this.renatDebounce.get(key);
+    if (prev) {
+      window.clearTimeout(prev.timer);
+      prev.notifyNeighbors = prev.notifyNeighbors || notifyNeighbors;
+      prev.ver = ver;
+      prev.timer = window.setTimeout(() => {
+        const entry = this.renatDebounce.get(key);
+        this.renatDebounce.delete(key);
+        if (!entry || entry.ver !== this.originVersion) return;
+        const cur = this.chunks.get(key);
+        if (cur) this.renaturalizeChunk(cur, entry.notifyNeighbors);
+      }, delayMs);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const entry = this.renatDebounce.get(key);
+      this.renatDebounce.delete(key);
+      if (!entry || entry.ver !== this.originVersion) return;
+      const cur = this.chunks.get(key);
+      if (cur) this.renaturalizeChunk(cur, entry.notifyNeighbors);
+    }, delayMs);
+    this.renatDebounce.set(key, { timer, notifyNeighbors, ver });
+  }
+
+  private applyStyledBufferToChunk(chunk: LoadedChunk, styled: RgbaImage): void {
+    chunk.satStyled = styled;
+    const img = chunk.texture.image as { data: Uint8ClampedArray; width: number; height: number };
+    if (img.width === styled.width && img.height === styled.height) {
+      img.data.set(styled.data);
+    } else {
+      chunk.texture.image = { data: styled.data, width: styled.width, height: styled.height };
+    }
+    chunk.texture.needsUpdate = true;
+  }
+
+  private applyForestFieldToChunk(chunk: LoadedChunk, field: ForestField): void {
+    chunk.forestField = field;
+    const img = chunk.forestDensityTex.image as { data: Uint8Array };
+    this.writeForestDensityBuffer(img.data, field, this.cfg.ENABLE_DENSE_FOREST);
+    chunk.forestDensityTex.needsUpdate = true;
+  }
+
   private renaturalizeChunk(chunk: LoadedChunk, notifyNeighbors: boolean): void {
     const key = chunk.key;
     const ver = this.originVersion;
     const epoch = ++chunk.natEpoch;
-    if (!this.cfg.ENABLE_NATURALIZE) {
-      this.restylizeChunkTexture(chunk);
-      this.updateChunkForest(chunk);
-      if (notifyNeighbors) this.restylizeCardinalNeighbors(chunk.tile);
-      this.onTextureUpdatedCb?.({
-        key: chunk.key,
-        tile: chunk.tile,
-        dem: chunk.dem,
-        raw: this.getSourceImage(chunk),
-        activeImage: this.getActiveImage(chunk),
-        styled: chunk.satStyled,
-        mask: null,
-        stats: null,
-        forestField: chunk.forestField,
-      });
-      return;
-    }
+    const perf = this.perfTracker;
+    const t0 = perf ? performance.now() : 0;
 
-    const src = this.getSourceImage(chunk);
-    this.runNaturalizeAsync(key, chunk.tile, src, chunk.dem, chunk.osm).then((nat) => {
+    // Coalesce any queued restyle for this chunk since we are stylizing it as part of this pass
+    this.restyleQueue.delete(key);
+
+    const finalize = (cur: LoadedChunk, styled: RgbaImage, forest: ForestField) => {
       if (ver !== this.originVersion) return;
-      const cur = this.chunks.get(key);
-      if (!cur || cur.natEpoch !== epoch) return;
-      cur.satClean = nat.image;
-      cur.natMask = nat.mask;
-      cur.natStats = nat.stats;
-      this.restylizeChunkTexture(cur);
-      this.updateChunkForest(cur);
-      if (notifyNeighbors) this.restylizeCardinalNeighbors(cur.tile);
+      if (this.chunks.get(key) !== cur || cur.natEpoch !== epoch) return;
+      this.applyStyledBufferToChunk(cur, styled);
+      this.applyForestFieldToChunk(cur, forest);
+      if (notifyNeighbors) this.enqueueCardinalRestyles(cur.tile);
+      if (perf) perf.recordRenaturalize(key, performance.now() - t0);
       this.onTextureUpdatedCb?.({
         key: cur.key,
         tile: cur.tile,
@@ -428,9 +888,37 @@ export class ChunkManager {
         activeImage: this.getActiveImage(cur),
         styled: cur.satStyled,
         mask: this.cfg.ENABLE_NATURALIZE ? cur.natMask : null,
+        waterMask: cur.waterMask,
         stats: this.cfg.ENABLE_NATURALIZE ? cur.natStats : null,
+        regionalBiome: cur.regionalBiome,
         forestField: cur.forestField,
       });
+    };
+
+    if (!this.cfg.ENABLE_NATURALIZE) {
+      const src = this.getSourceImage(chunk);
+      const active = this.getActiveImage(chunk);
+      Promise.all([
+        this.runStylizeAsync(key, active, this.getSatNeighbors(chunk.tile)),
+        this.runForestAsync(key, chunk.tile, src, active, chunk.dem, null, chunk.waterMask, chunk.regionalBiome, chunk.osm),
+      ]).then(([styled, forest]) => finalize(chunk, styled, forest));
+      return;
+    }
+
+    const src = this.getSourceImage(chunk);
+    this.runNaturalizeAsync(key, chunk.tile, src, chunk.dem, chunk.regionalBiome, chunk.osm).then((nat) => {
+      if (ver !== this.originVersion) return;
+      const cur = this.chunks.get(key);
+      if (!cur || cur.natEpoch !== epoch) return;
+      cur.satClean = nat.image;
+      cur.natMask = nat.mask;
+      cur.waterMask = nat.waterMask;
+      cur.natStats = nat.stats;
+      const active = this.getActiveImage(cur);
+      Promise.all([
+        this.runStylizeAsync(key, active, this.getSatNeighbors(cur.tile)),
+        this.runForestAsync(key, cur.tile, this.getSourceImage(cur), active, cur.dem, cur.natMask, cur.waterMask, cur.regionalBiome, cur.osm),
+      ]).then(([styled, forest]) => finalize(cur, styled, forest));
     });
   }
 
@@ -439,42 +927,81 @@ export class ChunkManager {
     if (!c) return;
     c.osm = osm;
     if (!this.cfg.ENABLE_NATURALIZE) {
-      this.updateChunkForest(c);
-      this.onTextureUpdatedCb?.({
-        key: c.key,
-        tile: c.tile,
-        dem: c.dem,
-        raw: this.getSourceImage(c),
-        activeImage: this.getActiveImage(c),
-        styled: c.satStyled,
-        mask: null,
-        stats: null,
-        forestField: c.forestField,
+      const ver = this.originVersion;
+      const epoch = c.natEpoch;
+      this.runForestAsync(
+        key,
+        c.tile,
+        this.getSourceImage(c),
+        this.getActiveImage(c),
+        c.dem,
+        null,
+        c.waterMask,
+        c.regionalBiome,
+        osm,
+      ).then((field) => {
+        if (ver !== this.originVersion) return;
+        const cur = this.chunks.get(key);
+        if (!cur || cur.natEpoch !== epoch) return;
+        this.applyForestFieldToChunk(cur, field);
+        this.onTextureUpdatedCb?.({
+          key: cur.key,
+          tile: cur.tile,
+          dem: cur.dem,
+          raw: this.getSourceImage(cur),
+          activeImage: this.getActiveImage(cur),
+          styled: cur.satStyled,
+          mask: null,
+          waterMask: cur.waterMask,
+          stats: null,
+          regionalBiome: cur.regionalBiome,
+          forestField: cur.forestField,
+        });
       });
       return;
     }
-    this.renaturalizeChunk(c, true);
+    this.scheduleRenaturalize(key, true, RENAT_DEBOUNCE_MS);
   }
 
   refreshNaturalize(): void {
-    for (const chunk of this.chunks.values()) {
-      this.renaturalizeChunk(chunk, false);
+    for (const key of this.chunks.keys()) {
+      this.scheduleRenaturalize(key, false, 80);
     }
   }
 
   refreshForestFields(): void {
+    const ver = this.originVersion;
     for (const chunk of this.chunks.values()) {
-      this.updateChunkForest(chunk);
-      this.onTextureUpdatedCb?.({
-        key: chunk.key,
-        tile: chunk.tile,
-        dem: chunk.dem,
-        raw: this.getSourceImage(chunk),
-        activeImage: this.getActiveImage(chunk),
-        styled: chunk.satStyled,
-        mask: this.cfg.ENABLE_NATURALIZE ? chunk.natMask : null,
-        stats: this.cfg.ENABLE_NATURALIZE ? chunk.natStats : null,
-        forestField: chunk.forestField,
+      const key = chunk.key;
+      const epoch = chunk.natEpoch;
+      this.runForestAsync(
+        key,
+        chunk.tile,
+        this.getSourceImage(chunk),
+        this.getActiveImage(chunk),
+        chunk.dem,
+        chunk.natMask,
+        chunk.waterMask,
+        chunk.regionalBiome,
+        chunk.osm,
+      ).then((field) => {
+        if (ver !== this.originVersion) return;
+        const cur = this.chunks.get(key);
+        if (!cur || cur.natEpoch !== epoch) return;
+        this.applyForestFieldToChunk(cur, field);
+        this.onTextureUpdatedCb?.({
+          key: cur.key,
+          tile: cur.tile,
+          dem: cur.dem,
+          raw: this.getSourceImage(cur),
+          activeImage: this.getActiveImage(cur),
+          styled: cur.satStyled,
+          mask: this.cfg.ENABLE_NATURALIZE ? cur.natMask : null,
+          waterMask: cur.waterMask,
+          stats: this.cfg.ENABLE_NATURALIZE ? cur.natStats : null,
+          regionalBiome: cur.regionalBiome,
+          forestField: cur.forestField,
+        });
       });
     }
   }
@@ -515,7 +1042,9 @@ export class ChunkManager {
 
   setOrigin(origin: WorldOrigin): void {
     this.clearChunks();
+    this.regionalBiomeCache.clear();
     this.origin = origin;
+    this.currentPlayerTile = worldToTile(0, 0, origin);
     this.originVersion += 1;
     this.hasBaseElevation = false;
     this.baseElevation = 0;
@@ -547,6 +1076,8 @@ export class ChunkManager {
     this.lastPlanX = playerX;
     this.lastPlanZ = playerZ;
     this.lastPlanRadius = this.cfg.DRAW_RADIUS_CHUNKS;
+    const playerTile = worldToTile(playerX, playerZ, this.origin);
+    this.currentPlayerTile = playerTile;
 
     const planned = planChunkRing(
       playerX,
@@ -557,9 +1088,11 @@ export class ChunkManager {
       this.cfg,
     );
     const keep = new Set<string>();
+    const plannedDist = new Map<string, number>();
 
     for (const p of planned) {
       keep.add(p.key);
+      plannedDist.set(p.key, p.distM);
       this.prevLods.set(p.key, p.lod);
     }
 
@@ -569,9 +1102,12 @@ export class ChunkManager {
         this.prevLods.delete(key);
       }
     }
-    // Cancel any queued z15 upgrades for chunks that scrolled out before base loaded
+    // Cancel any queued z15 upgrades for chunks that scrolled out of draw or z15 radius
     for (const [k, keys] of [...this.inFlightZ15.entries()]) {
-      if (!keep.has(k)) {
+      const c = this.chunks.get(k);
+      const outOfZ15Range =
+        !c || chebyshevTileDistance(playerTile, c.tile) > this.cfg.Z15_UPGRADE_RADIUS_CHUNKS;
+      if (!keep.has(k) || outOfZ15Range) {
         for (const zk of keys) this.queue.cancel(zk);
         this.inFlightZ15.delete(k);
       }
@@ -590,6 +1126,14 @@ export class ChunkManager {
         ) {
           this.rebuildChunkGeometry(existing, p.lod);
         }
+        // Kick off z15 upgrade when an already-loaded chunk enters the z15 radius
+        if (
+          !existing.z15Done &&
+          !this.inFlightZ15.has(existing.key) &&
+          chebyshevTileDistance(playerTile, existing.tile) <= this.cfg.Z15_UPGRADE_RADIUS_CHUNKS
+        ) {
+          this.startZ15Upgrade(existing.key, existing.tile, plannedDist.get(existing.key) ?? 0, this.originVersion);
+        }
         continue;
       }
       if (this.inFlight.has(p.key)) {
@@ -606,7 +1150,7 @@ export class ChunkManager {
     return this.sampler.heightAt(x, z) !== null;
   }
 
-  get stats(): { loadedChunks: number; pendingChunks: number; triangles: number; fallbackUsed: boolean } {
+  get stats(): { loadedChunks: number; pendingChunks: number; workQueueCount: number; triangles: number; fallbackUsed: boolean } {
     let fallbackUsed = false;
     for (const c of this.chunks.values()) {
       if (c.dem.isFallback) {
@@ -614,9 +1158,20 @@ export class ChunkManager {
         break;
       }
     }
+    const workQueueCount =
+      this.inFlight.size +
+      this.inFlightZ15.size +
+      this.renatDebounce.size +
+      this.natPendingQueue.length +
+      this.natInFlight +
+      this.restyleQueue.size +
+      this.restyleInFlight.size +
+      this.rebuildQueue.size +
+      this.workerJobs.size;
     return {
       loadedChunks: this.chunks.size,
       pendingChunks: this.inFlight.size,
+      workQueueCount,
       triangles: this.totalTriangles,
       fallbackUsed,
     };
@@ -695,7 +1250,7 @@ export class ChunkManager {
             this.hasBaseElevation = true;
           }
           this.rebuildChunkAndNeighbors(chunk.key);
-          this.renaturalizeChunk(cur, false);
+          this.scheduleRenaturalize(chunk.key, false, RENAT_DEBOUNCE_MS);
         })
         .catch(() => {
           this.demRetrying.delete(chunk.key);
@@ -734,36 +1289,75 @@ export class ChunkManager {
     };
   }
 
-  private restylizeCardinalNeighbors(tile: TileCoord): void {
+  private enqueueRestyle(key: string): void {
+    if (!this.chunks.has(key)) return;
+    if (this.restyleInFlight.has(key)) {
+      this.restyleDirtyWhileInFlight.add(key);
+      return;
+    }
+    this.restyleQueue.add(key);
+  }
+
+  private enqueueCardinalRestyles(tile: TileCoord): void {
     const dirs: Array<[number, number]> = [[0, -1], [0, 1], [-1, 0], [1, 0]];
     for (const [dx, dy] of dirs) {
       const nKey = this.neighborTileKey(tile, dx, dy);
-      const nChunk = nKey ? this.chunks.get(nKey) : undefined;
-      if (nChunk) this.restylizeChunkTexture(nChunk);
+      if (nKey && this.chunks.has(nKey)) {
+        this.enqueueRestyle(nKey);
+      }
     }
   }
 
-  private restylizeChunkTexture(chunk: LoadedChunk): void {
-    const styled = stylizeSatelliteBuffer(
-      this.getActiveImage(chunk),
-      this.cfg.SAT_TEX_SIZE,
-      EARTHY_TERRAIN_PALETTE,
-      this.cfg.SAT_DITHER_STRENGTH,
-      this.cfg.SAT_DESATURATE,
-      this.getSatNeighbors(chunk.tile),
-    );
-    chunk.satStyled = styled;
-    const img = chunk.texture.image as { data: Uint8ClampedArray; width: number; height: number };
-    if (img.width === styled.width && img.height === styled.height) {
-      img.data.set(styled.data);
-    } else {
-      chunk.texture.image = { data: styled.data, width: styled.width, height: styled.height };
+  pumpRestyles(maxPerFrame = 1, budgetMs = 8.0): void {
+    if (this.restyleQueue.size === 0 || this.restyleInFlight.size >= 2) return;
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    let started = 0;
+    const ver = this.originVersion;
+    for (const key of this.restyleQueue) {
+      this.restyleQueue.delete(key);
+      const chunk = this.chunks.get(key);
+      if (!chunk) continue;
+      if (this.restyleInFlight.has(key)) {
+        this.restyleDirtyWhileInFlight.add(key);
+        continue;
+      }
+      this.restyleInFlight.add(key);
+      const active = this.getActiveImage(chunk);
+      const neighbors = this.getSatNeighbors(chunk.tile);
+      this.runStylizeAsync(key, active, neighbors)
+        .then((styled) => {
+          this.restyleInFlight.delete(key);
+          if (ver === this.originVersion) {
+            const cur = this.chunks.get(key);
+            if (cur) this.applyStyledBufferToChunk(cur, styled);
+            if (this.restyleDirtyWhileInFlight.delete(key) && cur) {
+              this.restyleQueue.add(key);
+            }
+          } else {
+            this.restyleDirtyWhileInFlight.delete(key);
+          }
+        })
+        .catch(() => {
+          this.restyleInFlight.delete(key);
+          this.restyleDirtyWhileInFlight.delete(key);
+        });
+      started += 1;
+      if (started >= maxPerFrame || this.restyleInFlight.size >= 2) break;
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - t0 >= budgetMs) break;
     }
-    chunk.texture.needsUpdate = true;
   }
 
   private startZ15Upgrade(chunkKey: string, tile: TileCoord, basePriority: number, ver: number): void {
     if (this.inFlightZ15.has(chunkKey)) return;
+    const existing = this.chunks.get(chunkKey);
+    if (existing?.z15Done) return;
+    if (
+      this.currentPlayerTile &&
+      chebyshevTileDistance(this.currentPlayerTile, tile) > this.cfg.Z15_UPGRADE_RADIUS_CHUNKS
+    ) {
+      return;
+    }
     const { gridSize, tiles } = childTilesFor(tile, 2); // 4x4 at z15 (~3 m/px)
     const fetchKeys: string[] = [];
     const promises = tiles.map((ct, idx) => {
@@ -784,7 +1378,10 @@ export class ChunkManager {
         );
     });
 
-    if (fetchKeys.length > 0) this.inFlightZ15.set(chunkKey, fetchKeys);
+    if (fetchKeys.length > 0) {
+      this.inFlightZ15.set(chunkKey, fetchKeys);
+      this.perfTracker?.recordZ15Requests(fetchKeys.length);
+    }
 
     Promise.all(promises)
       .then((children) => {
@@ -799,7 +1396,8 @@ export class ChunkManager {
           return; // Keep z13 fallback silently on stitch mismatch
         }
         chunk.satHiRes = stitched;
-        this.renaturalizeChunk(chunk, true);
+        chunk.z15Done = true;
+        this.scheduleRenaturalize(chunkKey, true, RENAT_DEBOUNCE_MS);
       })
       .catch(() => {
         this.inFlightZ15.delete(chunkKey);
@@ -852,28 +1450,29 @@ export class ChunkManager {
           this.hasBaseElevation = true;
         }
 
+        const regionalBiome = this.initialRegionalBiomeForTile(tile);
         let satClean = raw;
         let natMask: Uint8Array | null = null;
+        let waterMask: Uint8Array | null = null;
         let natStats: NaturalizeStats | null = null;
         if (this.cfg.ENABLE_NATURALIZE) {
-          const nat = await this.runNaturalizeAsync(key, tile, raw, dem);
+          const nat = await this.runNaturalizeAsync(key, tile, raw, dem, regionalBiome);
           if (ver !== this.originVersion || !this.origin || !this.prevLods.has(key)) return;
           satClean = nat.image;
           natMask = nat.mask;
+          waterMask = nat.waterMask;
           natStats = nat.stats;
         }
 
         const curLod = this.prevLods.get(key) ?? targetLod;
         const activeImage = this.cfg.ENABLE_NATURALIZE ? satClean : raw;
 
-        const styled = stylizeSatelliteBuffer(
-          activeImage,
-          this.cfg.SAT_TEX_SIZE,
-          EARTHY_TERRAIN_PALETTE,
-          this.cfg.SAT_DITHER_STRENGTH,
-          this.cfg.SAT_DESATURATE,
-          this.getSatNeighbors(tile),
-        );
+        const [styled, forestField] = await Promise.all([
+          this.runStylizeAsync(key, activeImage, this.getSatNeighbors(tile)),
+          this.runForestAsync(key, tile, raw, activeImage, dem, natMask, waterMask, regionalBiome),
+        ]);
+        if (ver !== this.originVersion || !this.origin || !this.prevLods.has(key)) return;
+
         const tex = new THREE.DataTexture(styled.data, styled.width, styled.height, THREE.RGBAFormat);
         tex.magFilter = THREE.NearestFilter;
         tex.minFilter = THREE.NearestFilter;
@@ -884,12 +1483,13 @@ export class ChunkManager {
         tex.wrapT = THREE.ClampToEdgeWrapping;
         tex.needsUpdate = true;
 
-        const forestField = this.buildChunkForestField(tile, activeImage, dem, natMask);
         const forestDensityTex = this.makeForestDensityTex(forestField);
         if (!this.cfg.ENABLE_DENSE_FOREST) {
           (forestDensityTex.image as { data: Uint8Array }).data.fill(0);
           forestDensityTex.needsUpdate = true;
         }
+        const waterBedTex = this.makeWaterBedTex();
+        const beachTex = this.makeBeachTex();
 
         const mat = createTerrainMaterial(
           tex,
@@ -899,6 +1499,8 @@ export class ChunkManager {
           forestDensityTex,
           this.forestCanopyMap,
           this.forestFloorMap,
+          waterBedTex,
+          beachTex,
         );
         const b = tileBoundsWorld(tile, this.origin);
         const seg = this.cfg.LOD_SEGMENTS[curLod];
@@ -936,15 +1538,20 @@ export class ChunkManager {
           satHiRes: null,
           satClean,
           natMask,
+          waterMask,
           natStats,
+          regionalBiome,
           satStyled: styled,
           forestField,
           forestDensityTex,
+          waterBedTex,
+          beachTex,
           texture: tex,
           material: mat,
           mesh,
           triangles: (built.geometry.index?.count ?? 0) / 3,
           natEpoch: 1,
+          z15Done: false,
         };
         this.chunks.set(key, loaded);
 
@@ -955,17 +1562,36 @@ export class ChunkManager {
             const nChunk = nKey ? this.chunks.get(nKey) : undefined;
             if (!nChunk) continue;
             if (Math.abs(dx) + Math.abs(dy) === 1) {
-              this.restylizeChunkTexture(nChunk);
+              this.enqueueRestyle(nKey!);
             }
-            this.rebuildChunkGeometry(nChunk, nChunk.lod);
+            this.rebuildQueue.add(nKey!);
           }
         }
 
         this.recountTriangles();
-        this.onReadyCb?.({ key, tile, dem, raw, activeImage, styled, mask: natMask, stats: natStats, forestField });
+        this.onReadyCb?.({
+          key,
+          tile,
+          dem,
+          raw,
+          activeImage,
+          styled,
+          mask: natMask,
+          waterMask,
+          stats: natStats,
+          regionalBiome,
+          forestField,
+        });
 
-        // Kick off low-priority 4x4 z15 imagery upgrade for crisp detection & naturalization
-        this.startZ15Upgrade(key, tile, priority, ver);
+        // Low-priority regional biome z10 fetch (schedules debounced re-naturalize only if biome differs)
+        this.fetchRegionalBiomeInBackground(key, tile, ver);
+        // Kick off low-priority 4x4 z15 imagery upgrade only within Z15_UPGRADE_RADIUS_CHUNKS
+        if (
+          !this.currentPlayerTile ||
+          chebyshevTileDistance(this.currentPlayerTile, tile) <= this.cfg.Z15_UPGRADE_RADIUS_CHUNKS
+        ) {
+          this.startZ15Upgrade(key, tile, priority, ver);
+        }
       })
       .catch(() => {
         this.inFlight.delete(key);
@@ -1008,6 +1634,17 @@ export class ChunkManager {
       for (const zk of z15Keys) this.queue.cancel(zk);
       this.inFlightZ15.delete(key);
     }
+    const deb = this.renatDebounce.get(key);
+    if (deb) {
+      window.clearTimeout(deb.timer);
+      this.renatDebounce.delete(key);
+    }
+    this.restyleQueue.delete(key);
+    this.restyleInFlight.delete(key);
+    this.restyleDirtyWhileInFlight.delete(key);
+    for (let i = this.natPendingQueue.length - 1; i >= 0; i--) {
+      if (this.natPendingQueue[i].key === key) this.natPendingQueue.splice(i, 1);
+    }
     const c = this.chunks.get(key);
     if (!c) return;
     this.group.remove(c.mesh);
@@ -1015,16 +1652,29 @@ export class ChunkManager {
     c.material.dispose();
     c.texture.dispose();
     c.forestDensityTex.dispose();
+    c.waterBedTex.dispose();
+    c.beachTex.dispose();
+    if (this.lastSampleChunk === c) this.lastSampleChunk = null;
     this.sampler.unregister(key);
+    this.rebuildQueue.delete(key);
     this.chunks.delete(key);
     this.onDisposeCb?.(key);
   }
 
   private clearChunks(): void {
+    this.lastSampleChunk = null;
     this.queue.clear();
     this.inFlight.clear();
     this.inFlightZ15.clear();
+    for (const deb of this.renatDebounce.values()) window.clearTimeout(deb.timer);
+    this.renatDebounce.clear();
+    this.natPendingQueue.length = 0;
+    this.natInFlight = 0;
     this.natQueue.length = 0;
+    this.restyleQueue.clear();
+    this.restyleInFlight.clear();
+    this.restyleDirtyWhileInFlight.clear();
+    this.rebuildQueue.clear();
     for (const key of [...this.chunks.keys()]) {
       this.disposeChunk(key);
     }
@@ -1041,6 +1691,7 @@ export class ChunkManager {
 
   dispose(): void {
     this.clearChunks();
+    this.regionalBiomeCache.clear();
     if (this.worker) {
       this.worker.terminate();
       this.worker = null;

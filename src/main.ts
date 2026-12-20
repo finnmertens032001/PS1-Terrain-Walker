@@ -5,9 +5,10 @@
 import * as THREE from 'three';
 import './index.css';
 import { AmbienceAudio, type FootstepSurface } from './audio/ambience';
-import { CONFIG, type ShadowMode } from './config';
+import { CONFIG, DEFAULT_CONFIG, type ShadowMode } from './config';
 import { createWorldOrigin, latLonToWorld, parseCoordinates, worldToLatLon } from './core/geo';
 import { clamp } from './core/math';
+import { isPerfQueryEnabled, PerfTracker } from './core/perfLog';
 import { QualityGuard } from './core/quality';
 import { PostProcessPass } from './style/postProcess';
 import { createPsxSharedUniforms } from './style/psxShaderChunks';
@@ -73,6 +74,8 @@ const chunkManager = new ChunkManager(
   sharedUniforms,
   CONFIG,
 );
+const perfTracker = isPerfQueryEnabled() ? new PerfTracker() : null;
+chunkManager.setPerfTracker(perfTracker);
 const world = new WorldManager(scene, chunkManager, sampler, tex, CONFIG);
 sharedUniforms.uCloudShadowTex.value = world.sky.getCloudShadowTex();
 sharedUniforms.uCloudShadowScale.value = world.sky.getCloudShadowScale();
@@ -94,12 +97,14 @@ window.addEventListener('keydown', unlockAudio, { passive: true });
 const controls = new PlayerControls(renderer.domElement, (locked) => hud.setLocked(locked));
 const qualityGuard = new QualityGuard(
   CONFIG.DRAW_RADIUS_CHUNKS, CONFIG.FPS_FALLBACK_THRESHOLD, CONFIG.FPS_FALLBACK_SECONDS,
-  CONFIG.SHADOW_MODE, CONFIG.CLOUD_DETAIL_LEVEL,
+  CONFIG.SHADOW_MODE, CONFIG.CLOUD_DETAIL_LEVEL, CONFIG.WATER_QUALITY,
 );
 
 const params = new URLSearchParams(window.location.search);
 let mode: 'terrain' | 'diorama' = params.get('scene') === 'diorama' ? 'diorama' : 'terrain';
 let fpsVisible = true;
+let startupGuardUntilMs = performance.now() + 10_000;
+let lastChunkEventMs = 0;
 const tuningState: TuningState = { ambientScale: 1.0, sunScale: 1.0, cloudCoverageOverride: -1 };
 let origin = createWorldOrigin(CONFIG.DEFAULT_LAT, CONFIG.DEFAULT_LON, CONFIG.CHUNK_ZOOM);
 const player: PlayerState = { x: 0, y: 1200, z: 0, vy: 0, grounded: false, waitingForTerrain: true, slopeDeg: 0 };
@@ -121,9 +126,16 @@ const hud = new HudOverlay(hudRoot, {
     hud.setShadowModeLabel(CONFIG.SHADOW_MODE);
   },
   onToggleCarve: () => {
-    CONFIG.ENABLE_RIVER_CARVING = !CONFIG.ENABLE_RIVER_CARVING;
-    hud.setCarveLabel(CONFIG.ENABLE_RIVER_CARVING);
+    const next = !(CONFIG.ENABLE_WATER_CARVING && CONFIG.ENABLE_RIVER_CARVING);
+    CONFIG.ENABLE_WATER_CARVING = next;
+    CONFIG.ENABLE_RIVER_CARVING = next;
+    hud.setCarveLabel(next);
     chunkManager.rebuildAllMeshes();
+  },
+  onToggleWater3d: () => {
+    CONFIG.ENABLE_WATER_3D = !CONFIG.ENABLE_WATER_3D;
+    hud.setWater3dLabel(CONFIG.ENABLE_WATER_3D);
+    world.setWaterVisible(mode === 'terrain');
   },
   onToggleHeadBob: () => {
     CONFIG.ENABLE_HEAD_BOB = !CONFIG.ENABLE_HEAD_BOB;
@@ -134,12 +146,19 @@ const hud = new HudOverlay(hudRoot, {
     hud.setAutoQualityLabel(CONFIG.ENABLE_AUTO_QUALITY);
   },
   onResetQuality: () => {
-    qualityGuard.reset(2, 'BLOB', 2);
-    CONFIG.DRAW_RADIUS_CHUNKS = 2;
-    CONFIG.ENABLE_LIFE = true;
-    CONFIG.CLOUD_DETAIL_LEVEL = 2;
-    CONFIG.SHADOW_MODE = 'BLOB';
-    world.sky.setCloudDetailLevel(2);
+    qualityGuard.reset(
+      DEFAULT_CONFIG.DRAW_RADIUS_CHUNKS,
+      DEFAULT_CONFIG.SHADOW_MODE,
+      DEFAULT_CONFIG.CLOUD_DETAIL_LEVEL,
+      DEFAULT_CONFIG.WATER_QUALITY,
+    );
+    CONFIG.DRAW_RADIUS_CHUNKS = DEFAULT_CONFIG.DRAW_RADIUS_CHUNKS;
+    CONFIG.ENABLE_LIFE = DEFAULT_CONFIG.ENABLE_LIFE;
+    CONFIG.CLOUD_DETAIL_LEVEL = DEFAULT_CONFIG.CLOUD_DETAIL_LEVEL;
+    CONFIG.SHADOW_MODE = DEFAULT_CONFIG.SHADOW_MODE;
+    CONFIG.WATER_QUALITY = DEFAULT_CONFIG.WATER_QUALITY;
+    world.sky.setCloudDetailLevel(DEFAULT_CONFIG.CLOUD_DETAIL_LEVEL);
+    world.setWaterQuality(DEFAULT_CONFIG.WATER_QUALITY);
     world.vegetation.setQualityScale(1.0, 1.0);
     lightPool.configureShadows(CONFIG, isSoftwareGl);
     lowRes.resize(CONFIG.INTERNAL_W, CONFIG.INTERNAL_H);
@@ -188,18 +207,20 @@ const tuning = new TuningPanel(hudRoot, CONFIG, tuningState, {
 world.onOsmStatusChange((key, status) => tileDebug.setOsmStatus(key, status));
 
 chunkManager.onChunkReady((info) => {
+  lastChunkEventMs = performance.now();
   tileDebug.showTile(
     info.key, info.dem, info.raw, info.styled, info.mask, info.activeImage, info.stats,
     world.getOsmStatus(info.key), info.forestField,
   );
-  world.onChunkReady(info.key, info.tile, info.activeImage, info.mask, info.forestField);
+  world.onChunkReady(info.key, info.tile, info.activeImage, info.mask, info.forestField, info.waterMask, info.dem);
 });
 chunkManager.onChunkTextureUpdated((info) => {
+  lastChunkEventMs = performance.now();
   tileDebug.showTile(
     info.key, info.dem, info.raw, info.styled, info.mask, info.activeImage, info.stats,
     world.getOsmStatus(info.key), info.forestField,
   );
-  world.onChunkTextureUpdated(info.key, info.tile, info.activeImage, info.mask, info.forestField);
+  world.onChunkTextureUpdated(info.key, info.tile, info.activeImage, info.mask, info.forestField, info.waterMask, info.dem);
 });
 
 function setMode(next: 'terrain' | 'diorama'): void {
@@ -238,6 +259,9 @@ function loadLocation(raw: string): void {
   const parsed = parseCoordinates(raw);
   if (!parsed) { hud.setError('Invalid coordinates'); return; }
   hud.setError(null);
+  startupGuardUntilMs = performance.now() + 10_000;
+  lastChunkEventMs = performance.now();
+  perfTracker?.reset();
   origin = createWorldOrigin(parsed.lat, parsed.lon, CONFIG.CHUNK_ZOOM);
   const start = latLonToWorld(parsed.lat, parsed.lon, origin);
   world.resetForOrigin();
@@ -296,7 +320,8 @@ handleResize();
 hud.setCoordInputValue(`${CONFIG.DEFAULT_LAT.toFixed(6)}, ${CONFIG.DEFAULT_LON.toFixed(6)}`);
 hud.setSnapLabel(CONFIG.ENABLE_VERTEX_SNAP);
 hud.setShadowModeLabel(CONFIG.SHADOW_MODE);
-hud.setCarveLabel(CONFIG.ENABLE_RIVER_CARVING);
+hud.setCarveLabel(CONFIG.ENABLE_WATER_CARVING && CONFIG.ENABLE_RIVER_CARVING);
+hud.setWater3dLabel(CONFIG.ENABLE_WATER_3D);
 hud.setNaturalizeLabel(CONFIG.ENABLE_NATURALIZE);
 hud.setRoads3dLabel(CONFIG.ENABLE_OSM_ROADS_3D);
 hud.setBuildings3dLabel(CONFIG.ENABLE_OSM_BUILDINGS_3D);
@@ -338,7 +363,8 @@ const _forestEnv: ForestCollisionEnv = {
 function tick(): void {
   if (disposed) return;
   const now = performance.now();
-  const dt = Math.min(0.1, Math.max(0.001, (now - prevMs) / 1000));
+  const rawFrameMs = now - prevMs;
+  const dt = Math.min(0.1, Math.max(0.001, rawFrameMs / 1000));
   prevMs = now;
   elapsed += dt;
   smoothedFps = smoothedFps * 0.9 + (1 / dt) * 0.1;
@@ -346,7 +372,16 @@ function tick(): void {
   if (mode === 'terrain') {
     stepPlayer(player, controls, sampler, CONFIG, dt, undefined, _forestEnv);
     chunkManager.update(player.x, player.z);
+    chunkManager.pumpRebuilds(2, 4.0);
+    chunkManager.pumpRestyles(1, 8.0);
     hud.setWaiting(player.waitingForTerrain);
+    if (perfTracker) {
+      perfTracker.recordFrame(rawFrameMs);
+      const cs = chunkManager.stats;
+      if (cs.loadedChunks > 0 && cs.pendingChunks === 0 && !chunkManager.isWorkPending()) {
+        perfTracker.finishIfPending();
+      }
+    }
   } else {
     stepPlayer(player, controls, sampler, CONFIG, dt, 0);
     testScene.update(elapsed);
@@ -405,13 +440,21 @@ function tick(): void {
     audio.playFootstep(surf, controls.input.run);
   }
 
-  const qChanged = qualityGuard.sample(dt, CONFIG.ENABLE_AUTO_QUALITY && !isSoftwareGl);
+  const isLoading =
+    mode === 'terrain' &&
+    (chunkManager.stats.pendingChunks > 0 ||
+      chunkManager.isWorkPending() ||
+      now < startupGuardUntilMs ||
+      now - lastChunkEventMs < 4000);
+  const qChanged = qualityGuard.sample(dt, CONFIG.ENABLE_AUTO_QUALITY && !isSoftwareGl, isLoading);
   if (qChanged) {
     CONFIG.ENABLE_LIFE = qChanged.lifeEnabled;
     CONFIG.CLOUD_DETAIL_LEVEL = qChanged.cloudDetailLevel;
     CONFIG.SHADOW_MODE = qChanged.shadowMode;
     CONFIG.DRAW_RADIUS_CHUNKS = qChanged.drawRadius;
+    CONFIG.WATER_QUALITY = qChanged.waterQuality;
     world.sky.setCloudDetailLevel(qChanged.cloudDetailLevel);
+    world.setWaterQuality(qChanged.waterQuality);
     world.vegetation.setQualityScale(qChanged.forestDensityScale, qChanged.forestRadiusScale);
     lightPool.configureShadows(CONFIG, isSoftwareGl);
     hud.setShadowModeLabel(CONFIG.SHADOW_MODE);
@@ -438,7 +481,10 @@ function tick(): void {
     const over = sceneTris > CONFIG.MAX_TRIANGLES_BUDGET || sceneCalls > CONFIG.MAX_DRAW_CALLS_BUDGET;
     const vc = wf.vegetationCounts;
     const fmtK = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
-    const forestTag = mode === 'terrain' ? `tr:${fmtK(vc.nearTrees)}/${fmtK(vc.midClumps)}` : undefined;
+    const forestTag =
+      mode === 'terrain'
+        ? `tr:${fmtK(vc.nearTrees)}/${fmtK(vc.midClumps)} wt:${fmtK(world.water.getTriangleCount())}`
+        : undefined;
     hud.setPerf(
       smoothedFps, sceneTris, sceneCalls, `${lowRes.width}x${lowRes.height}`,
       lightPool.getShadowInfo(wf.blobCount, wf.celestial.nightFactor), over, forestTag,
