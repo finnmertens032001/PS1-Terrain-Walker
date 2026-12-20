@@ -159,6 +159,7 @@ describe('beachSystem', () => {
       waterKind: 'sea',
       waterY: 0,
       maxDepthM: 6,
+      maxCutM: 6,
       bankFalloffM: 24,
       outer: [
         { x: 0, z: 0 },
@@ -270,6 +271,7 @@ describe('beachSystem', () => {
       waterKind: 'sea',
       waterY: 0,
       maxDepthM: 6,
+      maxCutM: 6,
       bankFalloffM: 24,
       outer: [
         { x: 0, z: 0 },
@@ -289,8 +291,8 @@ describe('beachSystem', () => {
       minX: 0,
       minZ: 0,
       sizeM: 160,
-      // Steep coastal bank rising quickly above sea level (e.g. Bristol Channel / Wales)
-      sampleBaseH: (wx) => (wx <= 60 ? 0 : Math.min(20, (wx - 60) * 0.65)),
+      // Sloped coastal bank rising above sea level (~19 deg bank, within capped sea carve range)
+      sampleBaseH: (wx) => (wx <= 60 ? 0 : Math.min(20, (wx - 60) * 0.35)),
       sampleSlopeDeg: () => 12,
       regionalBiome: 'temperate',
       latitude: 51.43,

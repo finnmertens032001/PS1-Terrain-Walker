@@ -15,10 +15,13 @@ import type { ChunkManager } from '../terrain/chunkManager';
 import type { HeightSampler } from '../terrain/heightSampler';
 import {
   WorldWaterRegistry,
+  analyzeWaterPolygon,
   buildAreaCarveBody,
   buildRiverCarveBodies,
   buildSeaPolygonsFromOsmCoastlines,
   computeChannelDepthM,
+  computePolygonSignature,
+  computeStableImageryWaterId,
   computeWaterCarveDeltaIndexed,
   createWaterCarveIndex,
   defaultWaterWidthM,
@@ -31,6 +34,7 @@ import {
   type ResolvedWaterRiver,
   type WaterCarveBody,
   type WaterCarveIndex,
+  type XZPt,
 } from '../terrain/waterModel';
 import type { FacadeTextureSet } from '../textures/facades';
 import type { FoliageTextureSet } from '../textures/foliage';
@@ -81,6 +85,49 @@ export interface WorldFrameState {
   vegetationCounts: VegetationCounts;
 }
 
+export type WaterDebugStatus = 'osm' | 'imagery' | 'sea' | 'pending' | 'rejected';
+
+export interface WaterDebugRecord {
+  chunkKey: string;
+  id: number;
+  kind: string;
+  status: WaterDebugStatus;
+  level: number;
+  shoreSpreadM: number;
+  interiorSlopeDeg: number;
+  coverage: number;
+  reason: string;
+  outer: XZPt[];
+}
+
+export type RiverDebugStatus = 'ok' | 'pending' | 'clamped';
+
+export interface RiverDebugRecord {
+  chunkKey: string;
+  id: number;
+  widthM: number;
+  status: RiverDebugStatus;
+  coverage: number;
+  clampedPoints: number;
+  maxCutM: number;
+  pts: XZPt[];
+  ys: number[];
+}
+
+const WATER_DEBUG_COLORS: Record<WaterDebugStatus, number> = {
+  osm: 0x22ff44,
+  imagery: 0xffee22,
+  sea: 0x22eeff,
+  pending: 0xff33ff,
+  rejected: 0xff2222,
+};
+
+const RIVER_DEBUG_COLORS: Record<RiverDebugStatus, number> = {
+  ok: 0x3388ff,
+  pending: 0xff33ff,
+  clamped: 0xff8822,
+};
+
 export class WorldManager {
   readonly clock: GameClock;
   readonly weather: WeatherSystem;
@@ -103,6 +150,14 @@ export class WorldManager {
   private readonly waterMaskHashes = new Map<string, number>();
   private readonly carveSigs = new Map<string, string>();
   private readonly lastBeachBiome = new Map<string, RegionalBiomeId>();
+  private readonly pendingWaterChunks = new Set<string>();
+  private readonly pendingChunkMeta = new Map<string, { tile: TileCoord; waterMask: Uint8Array | null; dem?: DemTile }>();
+  private readonly waterDebugGroup = new THREE.Group();
+  private readonly waterDebugLines = new Map<string, THREE.Line[]>();
+  private readonly waterDebugRecords = new Map<string, WaterDebugRecord[]>();
+  private readonly riverDebugRecords = new Map<string, RiverDebugRecord[]>();
+  private waterDebugEnabled = false;
+  private rebuildingPending = false;
   private readonly chunkManager: ChunkManager;
   private readonly sampler: HeightSampler;
   private readonly cfg: AppConfig;
@@ -139,6 +194,10 @@ export class WorldManager {
     this.mist = new MorningMist(scene);
     this.smoke = new ChimneySmoke(scene);
 
+    this.waterDebugGroup.name = 'waterDebugOverlay';
+    this.waterDebugGroup.visible = false;
+    scene.add(this.waterDebugGroup);
+
     this.chunkManager.setRiverCarveProvider((key) => {
       if (!this.cfg.ENABLE_WATER_CARVING || !this.cfg.ENABLE_RIVER_CARVING) return undefined;
       const idx = this.getNeighborCarveIndex(key);
@@ -152,6 +211,9 @@ export class WorldManager {
       this.waterMaskHashes.delete(key);
       this.carveSigs.delete(key);
       this.lastBeachBiome.delete(key);
+      this.pendingWaterChunks.delete(key);
+      this.pendingChunkMeta.delete(key);
+      this.clearChunkWaterDebug(key);
       this.water.removeChunk(key);
       this.roads.removeChunk(key);
       this.buildings.removeChunk(key);
@@ -179,6 +241,140 @@ export class WorldManager {
     this.water.setQuality(q);
   }
 
+  isWaterDebugEnabled(): boolean {
+    return this.waterDebugEnabled;
+  }
+
+  setWaterDebugEnabled(enabled: boolean): void {
+    if (this.waterDebugEnabled === enabled) return;
+    this.waterDebugEnabled = enabled;
+    this.waterDebugGroup.visible = enabled;
+    if (!enabled) {
+      this.clearAllWaterDebug();
+      return;
+    }
+    const origin = this.chunkManager.getOrigin();
+    if (!origin) return;
+    this.clearAllWaterDebug();
+    for (const [key, meta] of this.pendingChunkMeta.entries()) {
+      const cd = this.chunkManager.getChunkData(key);
+      if (!cd) continue;
+      this.rebuildChunkWater(key, meta.tile, origin, this.osmCache.get(key), cd.waterMask ?? meta.waterMask, cd.dem);
+    }
+    // Also rebuild loaded chunks that had no pending polygons yet
+    for (const key of this.waterCarveBodies.keys()) {
+      if (this.waterDebugRecords.has(key)) continue;
+      const cd = this.chunkManager.getChunkData(key);
+      if (!cd) continue;
+      this.rebuildChunkWater(key, cd.tile, origin, this.osmCache.get(key), cd.waterMask, cd.dem);
+    }
+    this.printWaterDebugTable();
+  }
+
+  private clearChunkWaterDebug(key: string): void {
+    const lines = this.waterDebugLines.get(key);
+    if (lines) {
+      for (const l of lines) {
+        this.waterDebugGroup.remove(l);
+        l.geometry.dispose();
+        (l.material as THREE.Material).dispose();
+      }
+      this.waterDebugLines.delete(key);
+    }
+    this.waterDebugRecords.delete(key);
+    this.riverDebugRecords.delete(key);
+  }
+
+  private clearAllWaterDebug(): void {
+    for (const key of [...this.waterDebugLines.keys()]) {
+      this.clearChunkWaterDebug(key);
+    }
+    this.waterDebugRecords.clear();
+    this.riverDebugRecords.clear();
+  }
+
+  private updateChunkWaterDebug(key: string, records: WaterDebugRecord[], riverRecords: RiverDebugRecord[]): void {
+    this.clearChunkWaterDebug(key);
+    if (!this.waterDebugEnabled || (records.length === 0 && riverRecords.length === 0)) return;
+    if (records.length > 0) this.waterDebugRecords.set(key, records);
+    if (riverRecords.length > 0) this.riverDebugRecords.set(key, riverRecords);
+    const lines: THREE.Line[] = [];
+    for (const rec of records) {
+      if (rec.outer.length < 3) continue;
+      const positions = new Float32Array(rec.outer.length * 3);
+      const y = rec.level + 0.6;
+      for (let i = 0; i < rec.outer.length; i++) {
+        positions[i * 3] = rec.outer[i].x;
+        positions[i * 3 + 1] = y;
+        positions[i * 3 + 2] = rec.outer[i].z;
+      }
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      const mat = new THREE.LineBasicMaterial({ color: WATER_DEBUG_COLORS[rec.status] });
+      const loop = new THREE.LineLoop(geom, mat);
+      loop.name = `waterDbg:${key}:${rec.id}`;
+      loop.frustumCulled = false;
+      this.waterDebugGroup.add(loop);
+      lines.push(loop);
+    }
+    for (const rec of riverRecords) {
+      if (rec.pts.length < 2) continue;
+      const positions = new Float32Array(rec.pts.length * 3);
+      for (let i = 0; i < rec.pts.length; i++) {
+        positions[i * 3] = rec.pts[i].x;
+        positions[i * 3 + 1] = (rec.ys[i] ?? this.chunkManager.getBaseElevation()) + 0.6;
+        positions[i * 3 + 2] = rec.pts[i].z;
+      }
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      const mat = new THREE.LineBasicMaterial({ color: RIVER_DEBUG_COLORS[rec.status] });
+      const line = new THREE.Line(geom, mat);
+      line.name = `riverDbg:${key}:${rec.id}`;
+      line.frustumCulled = false;
+      this.waterDebugGroup.add(line);
+      lines.push(line);
+    }
+    if (lines.length > 0) this.waterDebugLines.set(key, lines);
+  }
+
+  printWaterDebugTable(): void {
+    const rows: Array<Record<string, string | number>> = [];
+    for (const list of this.waterDebugRecords.values()) {
+      for (const r of list) {
+        rows.push({
+          chunk: r.chunkKey,
+          id: r.id,
+          kind: r.kind,
+          status: r.status,
+          level: Number(r.level.toFixed(2)),
+          shoreSpread: Number(r.shoreSpreadM.toFixed(2)),
+          interiorSlope: Number(r.interiorSlopeDeg.toFixed(2)),
+          coverage: Number(r.coverage.toFixed(2)),
+          reason: r.reason,
+        });
+      }
+    }
+    for (const list of this.riverDebugRecords.values()) {
+      for (const r of list) {
+        rows.push({
+          chunk: r.chunkKey,
+          id: r.id,
+          kind: 'river',
+          status: r.status,
+          width: Number(r.widthM.toFixed(1)),
+          coverage: Number(r.coverage.toFixed(2)),
+          clampedPoints: r.clampedPoints,
+          maxCut: Number(r.maxCutM.toFixed(2)),
+        });
+      }
+    }
+    if (rows.length > 0) {
+      console.table(rows);
+    } else {
+      console.info('[WaterDebug] No water polygons or rivers currently loaded.');
+    }
+  }
+
   resetForOrigin(): void {
     this.originVersion += 1;
     this.overpass.clearPending();
@@ -189,6 +385,9 @@ export class WorldManager {
     this.waterMaskHashes.clear();
     this.carveSigs.clear();
     this.lastBeachBiome.clear();
+    this.pendingWaterChunks.clear();
+    this.pendingChunkMeta.clear();
+    this.clearAllWaterDebug();
     this.water.clear();
     this.roads.clear();
     this.buildings.clear();
@@ -244,6 +443,7 @@ export class WorldManager {
     const cached = this.osmCache.get(key);
     if (cached) {
       this.applyOsmToChunk(key, tile, origin, cached, waterMask, dem);
+      this.retryPendingNeighbors(tile, origin);
       return;
     }
 
@@ -251,6 +451,7 @@ export class WorldManager {
     if (waterMask) {
       this.rebuildChunkWater(key, tile, origin, undefined, waterMask, dem);
     }
+    this.retryPendingNeighbors(tile, origin);
 
     const nw = tileToLatLon(tile.x, tile.y, tile.z);
     const se = tileToLatLon(tile.x + 1, tile.y + 1, tile.z);
@@ -269,6 +470,37 @@ export class WorldManager {
       .catch((err) => {
         console.warn(`[WorldManager] OSM fetch exhausted for ${key}:`, err);
       });
+  }
+
+  private retryPendingNeighbors(tile: TileCoord, origin: WorldOrigin): void {
+    if (this.rebuildingPending || this.pendingWaterChunks.size === 0) return;
+    this.rebuildingPending = true;
+    try {
+      const maxTiles = Math.pow(2, tile.z);
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = tile.y + dy;
+        if (ny < 0 || ny >= maxTiles) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = ((tile.x + dx) % maxTiles + maxTiles) % maxTiles;
+          const nKey = tileKey(tile.z, nx, ny);
+          if (!this.pendingWaterChunks.has(nKey)) continue;
+          const meta = this.pendingChunkMeta.get(nKey);
+          const cd = this.chunkManager.getChunkData(nKey);
+          if (!cd) continue;
+          this.rebuildChunkWater(
+            nKey,
+            meta?.tile ?? cd.tile,
+            origin,
+            this.osmCache.get(nKey),
+            cd.waterMask ?? meta?.waterMask ?? null,
+            cd.dem,
+          );
+        }
+      }
+    } finally {
+      this.rebuildingPending = false;
+    }
   }
 
   onChunkTextureUpdated(
@@ -384,7 +616,7 @@ export class WorldManager {
       minX: b.minX,
       minZ: b.minZ,
       sizeM: b.sizeM,
-      sampleBaseH: (wx, wz) => this.samplePreCarveHeight(wx, wz),
+      sampleBaseH: (wx, wz) => this.samplePreCarveHeight(wx, wz) ?? this.chunkManager.getBaseElevation(),
       sampleSlopeDeg: (wx, wz) => this.chunkManager.sampleBaseSlopeDegAt(wx, wz),
       regionalBiome,
       latitude: centerLat,
@@ -398,10 +630,9 @@ export class WorldManager {
     this.vegetation.setBeachMask(key, b.minX, b.minZ, b.sizeM, beachData, BEACH_TEX_SIZE);
   }
 
-  private samplePreCarveHeight(wx: number, wz: number): number {
-    const base = this.chunkManager.sampleBaseElevationAt(wx, wz);
-    if (base !== null) return base;
-    return this.sampler.heightAt(wx, wz) ?? this.chunkManager.getBaseElevation();
+  /** Pre-carve DEM height only; returns null outside loaded chunks so bad constants never poison lake levels. */
+  private samplePreCarveHeight(wx: number, wz: number): number | null {
+    return this.chunkManager.sampleBaseElevationAt(wx, wz);
   }
 
   private rebuildChunkWater(
@@ -417,8 +648,14 @@ export class WorldManager {
     const areas: ResolvedWaterArea[] = [];
     const rivers: ResolvedWaterRiver[] = [];
     const carveBodies: WaterCarveBody[] = [];
+    const debugRecords: WaterDebugRecord[] = [];
+    const riverDebugRecords: RiverDebugRecord[] = [];
+    const collectDebug = this.waterDebugEnabled;
+    let hasPending = false;
 
-    const sampleH = (wx: number, wz: number) => this.samplePreCarveHeight(wx, wz);
+    const sampleHNull = (wx: number, wz: number): number | null => this.samplePreCarveHeight(wx, wz);
+    const sampleHNonNull = (wx: number, wz: number): number =>
+      this.samplePreCarveHeight(wx, wz) ?? this.chunkManager.getBaseElevation();
 
     // 1. OSM water features (ways & multipolygon relations)
     if (osm) {
@@ -426,20 +663,76 @@ export class WorldManager {
         if (w.isArea && w.points.length >= 4) {
           const outer = ringLatLonToXZ(w.points, origin);
           const inners = (w.innerPolygons ?? []).map((r) => ringLatLonToXZ(r, origin));
-          const shoreHeights: number[] = [];
-          const step = Math.max(1, Math.floor(outer.length / 40));
-          for (let i = 0; i < outer.length; i += step) {
-            shoreHeights.push(sampleH(outer[i].x, outer[i].z));
+          const analysis = analyzeWaterPolygon(outer, sampleHNull, { kind: w.kind, inners });
+          if (analysis.pending) {
+            hasPending = true;
+            if (collectDebug) {
+              debugRecords.push({
+                chunkKey: key,
+                id: w.id,
+                kind: w.kind,
+                status: 'pending',
+                level: analysis.medianShoreY,
+                shoreSpreadM: analysis.shoreSpreadM,
+                interiorSlopeDeg: analysis.interiorSlopeDeg,
+                coverage: analysis.coverage,
+                reason: analysis.reason,
+                outer,
+              });
+            }
+            continue;
           }
-          const waterY = this.waterRegistry.resolveLakeLevel(w.id, w.kind, shoreHeights);
+          const sig = computePolygonSignature(outer);
+          const waterY = this.waterRegistry.resolveLakeLevel(w.id, w.kind, [], {
+            sig,
+            coverage: analysis.coverage,
+            precomputedLevel: analysis.level,
+          });
           const area: ResolvedWaterArea = { id: w.id, kind: w.kind, waterY, outer, inners };
           areas.push(area);
-          carveBodies.push(buildAreaCarveBody(area));
+          carveBodies.push(buildAreaCarveBody(area, { steep: analysis.steep }));
+          if (collectDebug) {
+            debugRecords.push({
+              chunkKey: key,
+              id: w.id,
+              kind: w.kind,
+              status: w.kind === 'sea' ? 'sea' : 'osm',
+              level: waterY,
+              shoreSpreadM: analysis.shoreSpreadM,
+              interiorSlopeDeg: analysis.interiorSlopeDeg,
+              coverage: analysis.coverage,
+              reason: analysis.reason,
+              outer,
+            });
+          }
         } else if (!w.isArea && w.points.length >= 2) {
           const rawPts = ringLatLonToXZ(w.points, origin);
-          const prof = this.waterRegistry.resolveRiverProfile(w.id, rawPts, sampleH);
           const widthM = defaultWaterWidthM(w.kind, w.widthM);
           const halfWidthM = widthM * 0.5;
+          const prof = this.waterRegistry.resolveRiverProfile(
+            w.id,
+            rawPts,
+            sampleHNull,
+            halfWidthM,
+            { maxBelowGroundCapM: this.cfg.RIVER_MAX_BELOW_GROUND_M },
+          );
+          if (prof.pending) {
+            hasPending = true;
+            if (collectDebug) {
+              riverDebugRecords.push({
+                chunkKey: key,
+                id: w.id,
+                widthM,
+                status: 'pending',
+                coverage: prof.coverage,
+                clampedPoints: 0,
+                maxCutM: 0,
+                pts: rawPts,
+                ys: rawPts.map((pt) => sampleHNull(pt.x, pt.z) ?? this.chunkManager.getBaseElevation()),
+              });
+            }
+            continue;
+          }
           const depthM = Math.min(this.cfg.RIVER_CARVE_DEPTH_M * 1.35, computeChannelDepthM(widthM));
           const river: ResolvedWaterRiver = {
             id: w.id,
@@ -451,6 +744,28 @@ export class WorldManager {
           };
           rivers.push(river);
           carveBodies.push(...buildRiverCarveBodies(river));
+          if (collectDebug) {
+            let maxCut = 0;
+            for (let ri = 0; ri < prof.pts.length; ri++) {
+              const g = sampleHNull(prof.pts[ri].x, prof.pts[ri].z);
+              if (g !== null && Number.isFinite(g)) {
+                const rawCut = g - (prof.ys[ri] - depthM);
+                const cut = Math.min(Math.max(0, rawCut), Math.min(7.0, depthM + 1.0));
+                if (cut > maxCut) maxCut = cut;
+              }
+            }
+            riverDebugRecords.push({
+              chunkKey: key,
+              id: w.id,
+              widthM,
+              status: prof.clampedCount > 0 ? 'clamped' : 'ok',
+              coverage: prof.coverage,
+              clampedPoints: prof.clampedCount,
+              maxCutM: maxCut,
+              pts: prof.pts,
+              ys: prof.ys,
+            });
+          }
         }
       }
 
@@ -464,6 +779,20 @@ export class WorldManager {
           const area: ResolvedWaterArea = { id: f.id, kind: 'sea', waterY, outer: sp.outer, inners: sp.inners };
           areas.push(area);
           carveBodies.push(buildAreaCarveBody(area));
+          if (collectDebug) {
+            debugRecords.push({
+              chunkKey: key,
+              id: f.id,
+              kind: 'sea',
+              status: 'sea',
+              level: waterY,
+              shoreSpreadM: 0,
+              interiorSlopeDeg: 0,
+              coverage: 1,
+              reason: 'ok',
+              outer: sp.outer,
+            });
+          }
         }
       }
     }
@@ -513,26 +842,114 @@ export class WorldManager {
         }
 
         const vecPolys = vectorizeWaterMaskXZ(waterMask, mSize, mSize, bounds, osmWaterMask, 36, 720);
-        const keyHash = hashTileKey(key);
         for (let i = 0; i < vecPolys.length; i++) {
           const outer = vecPolys[i];
-          const shoreHeights: number[] = [];
+          const shoreSampled: number[] = [];
           let lowElevCount = 0;
           const step = Math.max(1, Math.floor(outer.length / 24));
           for (let k = 0; k < outer.length; k += step) {
-            const h = sampleH(outer[k].x, outer[k].z);
-            shoreHeights.push(h);
-            if (h <= 0.3) lowElevCount++;
+            const h = sampleHNull(outer[k].x, outer[k].z);
+            if (h !== null && Number.isFinite(h)) {
+              shoreSampled.push(h);
+              if (h <= 0.3) lowElevCount++;
+            }
           }
-          const isSea = rawW > 0 && lowElevCount >= Math.max(2, Math.floor(shoreHeights.length * 0.6));
+          const isSea = rawW > 0 && shoreSampled.length > 0 && lowElevCount >= Math.max(2, Math.floor(shoreSampled.length * 0.6));
           const kind = isSea ? 'sea' : 'imagery';
-          const id = -2_000_000 - keyHash * 32 - i;
-          const waterY = this.waterRegistry.resolveLakeLevel(id, kind, shoreHeights);
+          const id = computeStableImageryWaterId(key, outer);
+
+          if (isSea) {
+            const waterY = this.waterRegistry.resolveLakeLevel(id, 'sea', [0]);
+            const area: ResolvedWaterArea = { id, kind: 'sea', waterY, outer, inners: [] };
+            areas.push(area);
+            carveBodies.push(buildAreaCarveBody(area));
+            if (collectDebug) {
+              debugRecords.push({
+                chunkKey: key,
+                id,
+                kind: 'sea',
+                status: 'sea',
+                level: waterY,
+                shoreSpreadM: 0,
+                interiorSlopeDeg: 0,
+                coverage: 1,
+                reason: 'ok',
+                outer,
+              });
+            }
+            continue;
+          }
+
+          const analysis = analyzeWaterPolygon(outer, sampleHNull, { kind });
+          if (analysis.pending) {
+            hasPending = true;
+            if (collectDebug) {
+              debugRecords.push({
+                chunkKey: key,
+                id,
+                kind,
+                status: 'pending',
+                level: analysis.medianShoreY,
+                shoreSpreadM: analysis.shoreSpreadM,
+                interiorSlopeDeg: analysis.interiorSlopeDeg,
+                coverage: analysis.coverage,
+                reason: analysis.reason,
+                outer,
+              });
+            }
+            continue;
+          }
+          if (!analysis.valid) {
+            if (collectDebug) {
+              debugRecords.push({
+                chunkKey: key,
+                id,
+                kind,
+                status: 'rejected',
+                level: analysis.medianShoreY,
+                shoreSpreadM: analysis.shoreSpreadM,
+                interiorSlopeDeg: analysis.interiorSlopeDeg,
+                coverage: analysis.coverage,
+                reason: analysis.reason,
+                outer,
+              });
+            }
+            continue;
+          }
+
+          const sig = computePolygonSignature(outer);
+          const waterY = this.waterRegistry.resolveLakeLevel(id, kind, [], {
+            sig,
+            coverage: analysis.coverage,
+            precomputedLevel: analysis.level,
+          });
           const area: ResolvedWaterArea = { id, kind, waterY, outer, inners: [] };
           areas.push(area);
           carveBodies.push(buildAreaCarveBody(area));
+          if (collectDebug) {
+            debugRecords.push({
+              chunkKey: key,
+              id,
+              kind,
+              status: 'imagery',
+              level: waterY,
+              shoreSpreadM: analysis.shoreSpreadM,
+              interiorSlopeDeg: analysis.interiorSlopeDeg,
+              coverage: analysis.coverage,
+              reason: analysis.reason,
+              outer,
+            });
+          }
         }
       }
+    }
+
+    if (hasPending) {
+      this.pendingWaterChunks.add(key);
+      this.pendingChunkMeta.set(key, { tile, waterMask, dem: activeDem });
+    } else {
+      this.pendingWaterChunks.delete(key);
+      this.pendingChunkMeta.delete(key);
     }
 
     const prevCount = this.waterCarveBodies.get(key)?.length ?? 0;
@@ -547,11 +964,12 @@ export class WorldManager {
     const prevSig = this.carveSigs.get(key);
     this.carveSigs.set(key, carveSig);
 
-    const bedMask = sampleWaterBedMask(carveBodies, b.minX, b.minZ, b.sizeM, sampleH, 64, carveIdx ?? undefined);
+    const bedMask = sampleWaterBedMask(carveBodies, b.minX, b.minZ, b.sizeM, sampleHNonNull, 64, carveIdx ?? undefined);
     this.chunkManager.updateChunkWaterBed(key, bedMask);
 
     this.updateChunkBeach(key, tile, origin);
-    this.water.setChunkResolved(key, areas, rivers);
+    this.water.setChunkResolved(key, areas, rivers, sampleHNull);
+    if (collectDebug) this.updateChunkWaterDebug(key, debugRecords, riverDebugRecords);
 
     if (
       this.cfg.ENABLE_WATER_CARVING &&
@@ -688,6 +1106,8 @@ export class WorldManager {
 
   dispose(): void {
     this.overpass.clearPending();
+    this.clearAllWaterDebug();
+    this.waterDebugGroup.parent?.remove(this.waterDebugGroup);
     this.sky.dispose();
     this.water.dispose();
     this.roads.dispose();

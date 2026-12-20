@@ -137,6 +137,11 @@ const hud = new HudOverlay(hudRoot, {
     hud.setWater3dLabel(CONFIG.ENABLE_WATER_3D);
     world.setWaterVisible(mode === 'terrain');
   },
+  onToggleWaterDebug: () => {
+    const next = !world.isWaterDebugEnabled();
+    world.setWaterDebugEnabled(next);
+    hud.setWaterDebugActive(next);
+  },
   onToggleHeadBob: () => {
     CONFIG.ENABLE_HEAD_BOB = !CONFIG.ENABLE_HEAD_BOB;
     hud.setBobLabel(CONFIG.ENABLE_HEAD_BOB);
@@ -322,6 +327,10 @@ hud.setSnapLabel(CONFIG.ENABLE_VERTEX_SNAP);
 hud.setShadowModeLabel(CONFIG.SHADOW_MODE);
 hud.setCarveLabel(CONFIG.ENABLE_WATER_CARVING && CONFIG.ENABLE_RIVER_CARVING);
 hud.setWater3dLabel(CONFIG.ENABLE_WATER_3D);
+if (params.get('waterdebug') === '1') {
+  world.setWaterDebugEnabled(true);
+  hud.setWaterDebugActive(true);
+}
 hud.setNaturalizeLabel(CONFIG.ENABLE_NATURALIZE);
 hud.setRoads3dLabel(CONFIG.ENABLE_OSM_ROADS_3D);
 hud.setBuildings3dLabel(CONFIG.ENABLE_OSM_BUILDINGS_3D);

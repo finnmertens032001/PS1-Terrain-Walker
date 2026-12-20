@@ -599,76 +599,1265 @@ export function enforceMonotonicProfile(heights: ReadonlyArray<number>): number[
   return out;
 }
 
+export type WaterPolygonReason =
+  | 'ok'
+  | 'steep'
+  | 'pending'
+  | 'empty_ring'
+  | 'low_coverage'
+  | 'high_shore_spread'
+  | 'high_interior_slope';
+
+export interface AnalyzeWaterPolygonOptions {
+  kind: WaterKind;
+  inners?: ReadonlyArray<ReadonlyArray<XZPt>>;
+  shoreSamples?: number;
+  interiorGrid?: number;
+  slopeStepM?: number;
+}
+
+export interface WaterPolygonAnalysis {
+  level: number;
+  shoreSpreadM: number;
+  interiorSlopeDeg: number;
+  coverage: number;
+  valid: boolean;
+  steep: boolean;
+  pending: boolean;
+  reason: WaterPolygonReason;
+  medianShoreY: number;
+}
+
+function medianOfSorted(sorted: ReadonlyArray<number>): number {
+  const n = sorted.length;
+  if (n === 0) return 0;
+  const mid = Math.floor(n / 2);
+  return n % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) * 0.5;
+}
+
+function percentileOfSorted(sorted: ReadonlyArray<number>, p: number): number {
+  const n = sorted.length;
+  if (n === 0) return 0;
+  const idx = Math.max(0, Math.min(n - 1, Math.floor((n - 1) * p)));
+  return sorted[idx];
+}
+
 /**
- * Resolves and caches world-space water levels keyed by OSM feature ID so
- * rivers and lakes stay continuous across chunk borders.
+ * Computes a geometry signature for cache invalidation (quantized bbox + vertex count + rounded area).
  */
+export function computePolygonSignature(ring: ReadonlyArray<XZPt>): string {
+  if (ring.length === 0) return 'empty';
+  const bb = bboxOfRing(ring);
+  const absArea = Math.abs(signedAreaXZ(ring));
+  const q = (v: number) => Math.round(v / 8);
+  const qArea = Math.round(absArea / 100);
+  return `${q(bb.minX)}:${q(bb.maxX)}:${q(bb.minZ)}:${q(bb.maxZ)}|v:${ring.length}|a:${qArea}`;
+}
+
+/**
+ * Generates a stable negative ID for an imagery water polygon from tile key plus
+ * quantized centroid (~16 m) and log-quantized area (~10%), surviving re-vectorizations.
+ */
+export function computeStableImageryWaterId(key: string, ring: ReadonlyArray<XZPt>): number {
+  let sumX = 0;
+  let sumZ = 0;
+  const n = ring.length;
+  if (n > 0) {
+    for (let i = 0; i < n; i++) {
+      sumX += ring[i].x;
+      sumZ += ring[i].z;
+    }
+  }
+  const cx = n > 0 ? sumX / n : 0;
+  const cz = n > 0 ? sumZ / n : 0;
+  const qcx = Math.round(cx / 16);
+  const qcz = Math.round(cz / 16);
+  const absArea = Math.abs(signedAreaXZ(ring));
+  const qArea = Math.round(Math.log10(Math.max(1, absArea)) / Math.log10(1.1));
+  const sig = `${key}|${qcx},${qcz}|${qArea}`;
+  let h = 2166136261;
+  for (let i = 0; i < sig.length; i++) {
+    h ^= sig.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  // Keep strictly below -2_000_000 and within safe signed 32-bit int range
+  return -2_000_000 - ((h >>> 0) % 1_000_000_000);
+}
+
+/**
+ * Validates a water polygon against pre-carve terrain heights before meshing/carving.
+ * `sampleH` returns `number | null` (null when outside loaded DEM chunks).
+ */
+export function analyzeWaterPolygon(
+  ring: ReadonlyArray<XZPt>,
+  sampleH: (wx: number, wz: number) => number | null,
+  opts: AnalyzeWaterPolygonOptions,
+): WaterPolygonAnalysis {
+  if (opts.kind === 'sea') {
+    return {
+      level: 0,
+      shoreSpreadM: 0,
+      interiorSlopeDeg: 0,
+      coverage: 1,
+      valid: true,
+      steep: false,
+      pending: false,
+      reason: 'ok',
+      medianShoreY: 0,
+    };
+  }
+  if (ring.length < 3) {
+    return {
+      level: 0,
+      shoreSpreadM: 0,
+      interiorSlopeDeg: 0,
+      coverage: 0,
+      valid: false,
+      steep: false,
+      pending: false,
+      reason: 'empty_ring',
+      medianShoreY: 0,
+    };
+  }
+
+  const bb = bboxOfRing(ring);
+  const span = Math.hypot(bb.maxX - bb.minX, bb.maxZ - bb.minZ);
+  const shoreTarget = Math.max(8, opts.shoreSamples ?? 40);
+  const shoreStep = Math.max(1, ring.length / shoreTarget);
+  const shoreValid: number[] = [];
+  let totalSamples = 0;
+  let loadedSamples = 0;
+
+  for (let i = 0; i < ring.length; i += shoreStep) {
+    const p = ring[Math.min(ring.length - 1, Math.floor(i))];
+    totalSamples++;
+    const h = sampleH(p.x, p.z);
+    if (h !== null && Number.isFinite(h)) {
+      loadedSamples++;
+      shoreValid.push(h);
+    }
+  }
+
+  // Coarse interior grid (~8x8) to check slope inside the polygon
+  const gridN = Math.max(2, opts.interiorGrid ?? 8);
+  const bw = bb.maxX - bb.minX;
+  const bh = bb.maxZ - bb.minZ;
+  const slopeStep = opts.slopeStepM ?? Math.max(4, Math.min(20, span * 0.04));
+  let slopeSumDeg = 0;
+  let slopeCount = 0;
+  const inners = opts.inners ?? [];
+
+  for (let gz = 0; gz < gridN; gz++) {
+    const pz = bb.minZ + ((gz + 0.5) / gridN) * bh;
+    for (let gx = 0; gx < gridN; gx++) {
+      const px = bb.minX + ((gx + 0.5) / gridN) * bw;
+      if (!pointInRingXZ(px, pz, ring)) continue;
+      let inHole = false;
+      for (let hi = 0; hi < inners.length; hi++) {
+        if (pointInRingXZ(px, pz, inners[hi])) {
+          inHole = true;
+          break;
+        }
+      }
+      if (inHole) continue;
+
+      totalSamples++;
+      const hc = sampleH(px, pz);
+      if (hc === null || !Number.isFinite(hc)) continue;
+      loadedSamples++;
+
+      const hL = sampleH(px - slopeStep, pz);
+      const hR = sampleH(px + slopeStep, pz);
+      const hD = sampleH(px, pz - slopeStep);
+      const hU = sampleH(px, pz + slopeStep);
+      if (
+        hL !== null && Number.isFinite(hL) &&
+        hR !== null && Number.isFinite(hR) &&
+        hD !== null && Number.isFinite(hD) &&
+        hU !== null && Number.isFinite(hU)
+      ) {
+        const dzdx = (hR - hL) / (2 * slopeStep);
+        const dzdz = (hU - hD) / (2 * slopeStep);
+        slopeSumDeg += Math.atan(Math.hypot(dzdx, dzdz)) * (180 / Math.PI);
+        slopeCount++;
+      }
+    }
+  }
+
+  shoreValid.sort((a, b) => a - b);
+  const medianShoreY = medianOfSorted(shoreValid);
+  const level = medianShoreY - 0.15;
+  const shoreSpreadM = shoreValid.length >= 2
+    ? percentileOfSorted(shoreValid, 0.9) - percentileOfSorted(shoreValid, 0.1)
+    : 0;
+  const interiorSlopeDeg = slopeCount > 0 ? slopeSumDeg / slopeCount : 0;
+  const coverage = totalSamples > 0 ? loadedSamples / totalSamples : 0;
+
+  if (opts.kind === 'imagery') {
+    if (coverage < 0.9 || shoreValid.length === 0) {
+      return {
+        level,
+        shoreSpreadM,
+        interiorSlopeDeg,
+        coverage,
+        valid: false,
+        steep: false,
+        pending: true,
+        reason: 'low_coverage',
+        medianShoreY,
+      };
+    }
+    if (shoreSpreadM > 3 + 0.02 * span) {
+      return {
+        level,
+        shoreSpreadM,
+        interiorSlopeDeg,
+        coverage,
+        valid: false,
+        steep: true,
+        pending: false,
+        reason: 'high_shore_spread',
+        medianShoreY,
+      };
+    }
+    if (interiorSlopeDeg > 5) {
+      return {
+        level,
+        shoreSpreadM,
+        interiorSlopeDeg,
+        coverage,
+        valid: false,
+        steep: true,
+        pending: false,
+        reason: 'high_interior_slope',
+        medianShoreY,
+      };
+    }
+    return {
+      level,
+      shoreSpreadM,
+      interiorSlopeDeg,
+      coverage,
+      valid: true,
+      steep: false,
+      pending: false,
+      reason: 'ok',
+      medianShoreY,
+    };
+  }
+
+  // Trusted OSM water shapes: pending if coverage < 0.7, steep (capped carve) if high shore spread
+  if (coverage < 0.7 || shoreValid.length === 0) {
+    return {
+      level,
+      shoreSpreadM,
+      interiorSlopeDeg,
+      coverage,
+      valid: false,
+      steep: false,
+      pending: true,
+      reason: 'pending',
+      medianShoreY,
+    };
+  }
+  const steep = shoreSpreadM > 4 + 0.03 * span;
+  return {
+    level,
+    shoreSpreadM,
+    interiorSlopeDeg,
+    coverage,
+    valid: true,
+    steep,
+    pending: false,
+    reason: steep ? 'steep' : 'ok',
+    medianShoreY,
+  };
+}
+
+export const AREA_WATER_CONFORM_TUNING = {
+  /** Base grid cell spacing (m) for terrain-conforming area water. */
+  GRID_CELL_M: 14,
+  /** Maximum grid resolution per axis per polygon so huge lakes stay fast. */
+  MAX_GRID_AXIS: 48,
+  /** Small elevation slack (m) above water level when keeping wet/shore cells. */
+  SHORE_EPS_M: 0.25,
+  /** Maximum overhang (m) allowed on exposed edges before clipping/lowering. */
+  MAX_HANG_M: 0.5,
+  /** Shore spread (m) above which large riverbank/wetland polygons are sliced. */
+  SLICE_SPREAD_THRESHOLD_M: 3.0,
+  /** Cell size (m) for slicing sloped riverbank/wetland polygons. */
+  SLICE_CELL_M: 128,
+  /** Maximum step (m) allowed between adjacent monotonic downstream slices. */
+  SLICE_MAX_STEP_M: 1.0,
+  /** Maximum allowed river water level above lowest bank ground (m). */
+  RIVER_MAX_BANK_HANG_M: 0.5,
+} as const;
+
+export interface SpillLevelResult {
+  level: number;
+  spilled: boolean;
+  contained: boolean;
+}
+
+export interface ConformingAreaMeshOptions {
+  cellSizeM?: number;
+  maxGridAxis?: number;
+  epsM?: number;
+  maxHangM?: number;
+  maxVerts?: number;
+  sliceSpreadThresholdM?: number;
+  sliceCellM?: number;
+  sliceMaxStepM?: number;
+}
+
+export interface ConformingWaterMesh {
+  pos: Float32Array;
+  uv: Float32Array;
+  shore: Float32Array;
+  idx: Uint32Array;
+  level: number;
+  spilled: boolean;
+  contained: boolean;
+  sliced: boolean;
+  sliceCount: number;
+  /** True when the area is flat enough (and unspilled) that polygon triangulation is unchanged. */
+  isFlat: boolean;
+}
+
+interface GridNodeState {
+  x: number;
+  z: number;
+  demH: number;
+  inPoly: boolean;
+  level: number;
+  val: number;
+  shore: number;
+}
+
+/**
+ * Checks whether a polygon can hold water at `level` without leaking out an open boundary edge
+ * onto terrain dropping more than `maxHangM` below `level`. Uses 4-connected flood-fill from
+ * the lowest interior node(s).
+ */
+function doesLevelSpill(
+  nx: number,
+  nz: number,
+  inPoly: Uint8Array,
+  demH: Float32Array,
+  outsideDropMask: Uint8Array,
+  level: number,
+  maxHangM: number,
+  queue: Int32Array,
+  visited: Uint8Array,
+  x0: number,
+  z0: number,
+  cellM: number,
+  sampleH: (wx: number, wz: number) => number | null,
+): boolean {
+  const total = nx * nz;
+  visited.fill(0);
+  let head = 0;
+  let tail = 0;
+  let minH = Infinity;
+  for (let i = 0; i < total; i++) {
+    if (!inPoly[i]) continue;
+    const h = demH[i];
+    if (Number.isFinite(h) && h < minH) minH = h;
+  }
+  if (!Number.isFinite(minH) || minH > level) return false;
+
+  // Seed all interior nodes at/below level (captures disconnected sub-basins inside one polygon)
+  for (let i = 0; i < total; i++) {
+    if (!inPoly[i]) continue;
+    const h = demH[i];
+    if (Number.isFinite(h) && h <= level) {
+      visited[i] = 1;
+      queue[tail++] = i;
+    }
+  }
+
+  while (head < tail) {
+    const idx = queue[head++];
+    if (outsideDropMask[idx]) {
+      const gz = Math.floor(idx / nx);
+      const gx = idx - gz * nx;
+      const px = x0 + gx * cellM;
+      const pz = z0 + gz * cellM;
+      // Check adjacent outside nodes and exact edge midpoints for a real drop > maxHangM
+      const dirs: ReadonlyArray<[number, number]> = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+      for (let d = 0; d < 4; d++) {
+        const ngx = gx + dirs[d][0];
+        const ngz = gz + dirs[d][1];
+        if (ngx < 0 || ngx >= nx || ngz < 0 || ngz >= nz) continue;
+        const nIdx = ngz * nx + ngx;
+        if (inPoly[nIdx]) continue;
+        const nh = demH[nIdx];
+        if (Number.isFinite(nh) && nh < level - maxHangM) return true;
+        const midH = sampleH(px + dirs[d][0] * cellM * 0.5, pz + dirs[d][1] * cellM * 0.5);
+        if (midH !== null && Number.isFinite(midH) && midH < level - maxHangM) return true;
+      }
+    }
+    const gz = Math.floor(idx / nx);
+    const gx = idx - gz * nx;
+    if (gx > 0) {
+      const n = idx - 1;
+      if (inPoly[n] && !visited[n] && Number.isFinite(demH[n]) && demH[n] <= level) {
+        visited[n] = 1;
+        queue[tail++] = n;
+      }
+    }
+    if (gx + 1 < nx) {
+      const n = idx + 1;
+      if (inPoly[n] && !visited[n] && Number.isFinite(demH[n]) && demH[n] <= level) {
+        visited[n] = 1;
+        queue[tail++] = n;
+      }
+    }
+    if (gz > 0) {
+      const n = idx - nx;
+      if (inPoly[n] && !visited[n] && Number.isFinite(demH[n]) && demH[n] <= level) {
+        visited[n] = 1;
+        queue[tail++] = n;
+      }
+    }
+    if (gz + 1 < nz) {
+      const n = idx + nx;
+      if (inPoly[n] && !visited[n] && Number.isFinite(demH[n]) && demH[n] <= level) {
+        visited[n] = 1;
+        queue[tail++] = n;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Finds the highest water level <= `initialLevel` that cannot spill out of the polygon
+ * onto lower exterior terrain (within `maxHangM` overhang tolerance).
+ */
+export function findAreaSpillLevel(
+  outer: ReadonlyArray<XZPt>,
+  inners: ReadonlyArray<ReadonlyArray<XZPt>>,
+  initialLevel: number,
+  sampleH: (wx: number, wz: number) => number | null,
+  opts?: { cellSizeM?: number; maxGridAxis?: number; maxHangM?: number },
+): SpillLevelResult {
+  if (outer.length < 3) return { level: initialLevel, spilled: false, contained: false };
+  const bb = bboxOfRing(outer);
+  const bw = Math.max(1, bb.maxX - bb.minX);
+  const bh = Math.max(1, bb.maxZ - bb.minZ);
+  const maxAxis = Math.max(6, opts?.maxGridAxis ?? AREA_WATER_CONFORM_TUNING.MAX_GRID_AXIS);
+  const baseCell = Math.max(4, opts?.cellSizeM ?? AREA_WATER_CONFORM_TUNING.GRID_CELL_M);
+  const cellM = Math.max(baseCell, Math.max(bw, bh) / Math.max(4, maxAxis - 2));
+  const maxHangM = opts?.maxHangM ?? AREA_WATER_CONFORM_TUNING.MAX_HANG_M;
+
+  const x0 = bb.minX - cellM;
+  const z0 = bb.minZ - cellM;
+  const nx = Math.max(4, Math.ceil((bw + cellM * 2) / cellM) + 1);
+  const nz = Math.max(4, Math.ceil((bh + cellM * 2) / cellM) + 1);
+  const total = nx * nz;
+
+  const inPoly = new Uint8Array(total);
+  const demH = new Float32Array(total);
+  demH.fill(NaN);
+  let minInteriorH = Infinity;
+  let interiorCount = 0;
+
+  for (let gz = 0; gz < nz; gz++) {
+    const wz = z0 + gz * cellM;
+    for (let gx = 0; gx < nx; gx++) {
+      const wx = x0 + gx * cellM;
+      const idx = gz * nx + gx;
+      const h = sampleH(wx, wz);
+      if (h !== null && Number.isFinite(h)) demH[idx] = h;
+      let inside = pointInRingXZ(wx, wz, outer);
+      if (inside && inners.length > 0) {
+        for (let hi = 0; hi < inners.length; hi++) {
+          if (pointInRingXZ(wx, wz, inners[hi])) {
+            inside = false;
+            break;
+          }
+        }
+      }
+      if (inside) {
+        inPoly[idx] = 1;
+        interiorCount++;
+        if (Number.isFinite(demH[idx]) && demH[idx] < minInteriorH) minInteriorH = demH[idx];
+      }
+    }
+  }
+
+  if (interiorCount === 0 || !Number.isFinite(minInteriorH)) {
+    return { level: initialLevel, spilled: false, contained: false };
+  }
+
+  const outsideDropMask = new Uint8Array(total);
+  for (let gz = 0; gz < nz; gz++) {
+    for (let gx = 0; gx < nx; gx++) {
+      const idx = gz * nx + gx;
+      if (!inPoly[idx]) continue;
+      if (
+        (gx > 0 && !inPoly[idx - 1]) ||
+        (gx + 1 < nx && !inPoly[idx + 1]) ||
+        (gz > 0 && !inPoly[idx - nx]) ||
+        (gz + 1 < nz && !inPoly[idx + nx])
+      ) {
+        outsideDropMask[idx] = 1;
+      }
+    }
+  }
+
+  const queue = new Int32Array(total);
+  const visited = new Uint8Array(total);
+
+  if (!doesLevelSpill(nx, nz, inPoly, demH, outsideDropMask, initialLevel, maxHangM, queue, visited, x0, z0, cellM, sampleH)) {
+    return { level: initialLevel, spilled: false, contained: true };
+  }
+
+  const loStart = Math.min(minInteriorH - maxHangM, initialLevel);
+  if (doesLevelSpill(nx, nz, inPoly, demH, outsideDropMask, minInteriorH, maxHangM, queue, visited, x0, z0, cellM, sampleH)) {
+    return { level: minInteriorH, spilled: true, contained: false };
+  }
+
+  let lo = loStart;
+  let hi = initialLevel;
+  for (let iter = 0; iter < 16; iter++) {
+    const mid = (lo + hi) * 0.5;
+    if (doesLevelSpill(nx, nz, inPoly, demH, outsideDropMask, mid, maxHangM, queue, visited, x0, z0, cellM, sampleH)) {
+      hi = mid;
+    } else {
+      lo = mid;
+    }
+  }
+  return { level: lo, spilled: true, contained: true };
+}
+
+/**
+ * Builds a terrain-conforming water surface mesh inside an area polygon using a pre-carve
+ * DEM grid (~12-16 m), spill pour-level clamping, optional 128 m monotonic slicing for sloped
+ * riverbanks/wetlands, and exact triangle-level contour clipping (crack-free marching simplex).
+ */
+export function buildConformingAreaMeshXZ(
+  area: ResolvedWaterArea,
+  sampleH: (wx: number, wz: number) => number | null,
+  opts: ConformingAreaMeshOptions = {},
+): ConformingWaterMesh {
+  const empty: ConformingWaterMesh = {
+    pos: new Float32Array(0),
+    uv: new Float32Array(0),
+    shore: new Float32Array(0),
+    idx: new Uint32Array(0),
+    level: area.waterY,
+    spilled: false,
+    contained: false,
+    sliced: false,
+    sliceCount: 1,
+    isFlat: false,
+  };
+  if (area.outer.length < 3) return empty;
+  if (area.kind === 'sea') {
+    return { ...empty, level: 0, contained: true, isFlat: true };
+  }
+
+  const bb = bboxOfRing(area.outer);
+  const bw = Math.max(1, bb.maxX - bb.minX);
+  const bh = Math.max(1, bb.maxZ - bb.minZ);
+  const epsM = opts.epsM ?? AREA_WATER_CONFORM_TUNING.SHORE_EPS_M;
+  const maxHangM = opts.maxHangM ?? AREA_WATER_CONFORM_TUNING.MAX_HANG_M;
+  const maxVerts = Math.max(64, opts.maxVerts ?? 3200);
+  const baseCell = Math.max(4, opts.cellSizeM ?? AREA_WATER_CONFORM_TUNING.GRID_CELL_M);
+  const maxAxis = Math.max(6, Math.min(opts.maxGridAxis ?? AREA_WATER_CONFORM_TUNING.MAX_GRID_AXIS, Math.floor(Math.sqrt(maxVerts * 0.85))));
+  const cellM = Math.max(baseCell, Math.max(bw, bh) / Math.max(4, maxAxis - 2));
+
+  const x0 = bb.minX - cellM;
+  const z0 = bb.minZ - cellM;
+  const nx = Math.max(4, Math.ceil((bw + cellM * 2) / cellM) + 1);
+  const nz = Math.max(4, Math.ceil((bh + cellM * 2) / cellM) + 1);
+  const total = nx * nz;
+
+  const inPoly = new Uint8Array(total);
+  const demH = new Float32Array(total);
+  demH.fill(NaN);
+  let minIntH = Infinity;
+  let maxIntH = -Infinity;
+  let minBndH = Infinity;
+  let maxBndH = -Infinity;
+  let intCount = 0;
+
+  for (let gz = 0; gz < nz; gz++) {
+    const wz = z0 + gz * cellM;
+    for (let gx = 0; gx < nx; gx++) {
+      const wx = x0 + gx * cellM;
+      const idx = gz * nx + gx;
+      const h = sampleH(wx, wz);
+      if (h !== null && Number.isFinite(h)) demH[idx] = h;
+      let inside = pointInRingXZ(wx, wz, area.outer);
+      if (inside && area.inners.length > 0) {
+        for (let hi = 0; hi < area.inners.length; hi++) {
+          if (pointInRingXZ(wx, wz, area.inners[hi])) {
+            inside = false;
+            break;
+          }
+        }
+      }
+      if (inside) {
+        inPoly[idx] = 1;
+        intCount++;
+        if (Number.isFinite(demH[idx])) {
+          if (demH[idx] < minIntH) minIntH = demH[idx];
+          if (demH[idx] > maxIntH) maxIntH = demH[idx];
+        }
+      }
+    }
+  }
+
+  if (intCount === 0 || !Number.isFinite(minIntH)) return empty;
+
+  // Identify boundary interior nodes and check exterior drops
+  const outsideDropMask = new Uint8Array(total);
+  let maxOutsideDrop = 0;
+  for (let gz = 0; gz < nz; gz++) {
+    const wz = z0 + gz * cellM;
+    for (let gx = 0; gx < nx; gx++) {
+      const wx = x0 + gx * cellM;
+      const idx = gz * nx + gx;
+      if (!inPoly[idx]) continue;
+      let isBnd = false;
+      const dirs: ReadonlyArray<[number, number]> = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+      for (let d = 0; d < 4; d++) {
+        const ngx = gx + dirs[d][0];
+        const ngz = gz + dirs[d][1];
+        if (ngx < 0 || ngx >= nx || ngz < 0 || ngz >= nz) continue;
+        const nIdx = ngz * nx + ngx;
+        if (!inPoly[nIdx]) {
+          isBnd = true;
+          const nh = demH[nIdx];
+          if (Number.isFinite(nh)) {
+            const drop = area.waterY - nh;
+            if (drop > maxOutsideDrop) maxOutsideDrop = drop;
+          }
+          const midH = sampleH(wx + dirs[d][0] * cellM * 0.5, wz + dirs[d][1] * cellM * 0.5);
+          if (midH !== null && Number.isFinite(midH)) {
+            const mDrop = area.waterY - midH;
+            if (mDrop > maxOutsideDrop) maxOutsideDrop = mDrop;
+          }
+        }
+      }
+      if (isBnd) {
+        outsideDropMask[idx] = 1;
+        if (Number.isFinite(demH[idx])) {
+          if (demH[idx] < minBndH) minBndH = demH[idx];
+          if (demH[idx] > maxBndH) maxBndH = demH[idx];
+        }
+      }
+    }
+  }
+
+  const shoreSpread = Number.isFinite(minBndH) && Number.isFinite(maxBndH) ? maxBndH - minBndH : maxIntH - minIntH;
+  const interiorRelief = maxIntH - minIntH;
+
+  // Flat areas with no exterior drop keep exact polygon triangulation unchanged
+  if (interiorRelief <= 0.5 && maxOutsideDrop <= maxHangM) {
+    return { ...empty, level: area.waterY, contained: true, isFlat: true };
+  }
+
+  // Decide whether to slice a sloped riverbank or wetland into monotonic ~128 m cells
+  const sliceThreshold = opts.sliceSpreadThresholdM ?? AREA_WATER_CONFORM_TUNING.SLICE_SPREAD_THRESHOLD_M;
+  const canSlice = (area.kind === 'riverbank' || area.kind === 'wetland') && shoreSpread > sliceThreshold;
+  const nodeLevel = new Float32Array(total);
+  let finalLevel = area.waterY;
+  let spilled = false;
+  let contained = true;
+  let sliced = false;
+  let sliceCount = 1;
+
+  if (canSlice) {
+    const sliceCellM = opts.sliceCellM ?? AREA_WATER_CONFORM_TUNING.SLICE_CELL_M;
+    const maxStepM = opts.sliceMaxStepM ?? AREA_WATER_CONFORM_TUNING.SLICE_MAX_STEP_M;
+    const sliceBuckets = new Map<string, { sx: number; sz: number; hs: number[]; minEdgeH: number; level: number }>();
+
+    for (let gz = 0; gz < nz; gz++) {
+      const wz = z0 + gz * cellM;
+      for (let gx = 0; gx < nx; gx++) {
+        const wx = x0 + gx * cellM;
+        const idx = gz * nx + gx;
+        if (!inPoly[idx] || !Number.isFinite(demH[idx])) continue;
+        const sx = Math.floor(wx / sliceCellM);
+        const sz = Math.floor(wz / sliceCellM);
+        const sk = `${sx},${sz}`;
+        let bucket = sliceBuckets.get(sk);
+        if (!bucket) {
+          bucket = { sx, sz, hs: [], minEdgeH: Infinity, level: 0 };
+          sliceBuckets.set(sk, bucket);
+        }
+        bucket.hs.push(demH[idx]);
+        if (outsideDropMask[idx]) {
+          // Check adjacent outside drop for this slice
+          const dirs: ReadonlyArray<[number, number]> = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+          for (let d = 0; d < 4; d++) {
+            const ngx = gx + dirs[d][0];
+            const ngz = gz + dirs[d][1];
+            if (ngx < 0 || ngx >= nx || ngz < 0 || ngz >= nz) continue;
+            const nIdx = ngz * nx + ngx;
+            if (!inPoly[nIdx] && Number.isFinite(demH[nIdx]) && demH[nIdx] < bucket.minEdgeH) {
+              bucket.minEdgeH = demH[nIdx];
+            }
+          }
+        }
+      }
+    }
+
+    if (sliceBuckets.size > 1) {
+      sliced = true;
+      sliceCount = sliceBuckets.size;
+      for (const b of sliceBuckets.values()) {
+        b.hs.sort((a, c) => a - c);
+        let lvl = medianOfSorted(b.hs) - 0.15;
+        if (Number.isFinite(b.minEdgeH) && lvl > b.minEdgeH + maxHangM * 0.8) {
+          lvl = b.minEdgeH + maxHangM * 0.8;
+          spilled = true;
+        }
+        b.level = lvl;
+      }
+      // Monotonic downstream relaxation: pull upper slice down so step to any adjacent slice <= maxStepM
+      for (let iter = 0; iter < Math.min(64, sliceBuckets.size * 2); iter++) {
+        let changed = false;
+        for (const b of sliceBuckets.values()) {
+          const nbs = [`${b.sx - 1},${b.sz}`, `${b.sx + 1},${b.sz}`, `${b.sx},${b.sz - 1}`, `${b.sx},${b.sz + 1}`];
+          for (const nk of nbs) {
+            const nb = sliceBuckets.get(nk);
+            if (!nb) continue;
+            if (b.level > nb.level + maxStepM) {
+              b.level = nb.level + maxStepM;
+              changed = true;
+            }
+          }
+        }
+        if (!changed) break;
+      }
+
+      let lvlSum = 0;
+      let lvlCnt = 0;
+      for (let gz = 0; gz < nz; gz++) {
+        const wz = z0 + gz * cellM;
+        for (let gx = 0; gx < nx; gx++) {
+          const wx = x0 + gx * cellM;
+          const idx = gz * nx + gx;
+          const sx = Math.floor(wx / sliceCellM);
+          const sz = Math.floor(wz / sliceCellM);
+          const own = sliceBuckets.get(`${sx},${sz}`);
+          // Smoothly blend with nearby slice centers so adjacent cells have zero step cracks
+          let wSum = 0;
+          let vSum = 0;
+          for (let dz = -1; dz <= 1; dz++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              const nb = sliceBuckets.get(`${sx + dx},${sz + dz}`);
+              if (!nb) continue;
+              const cx = (nb.sx + 0.5) * sliceCellM;
+              const cz = (nb.sz + 0.5) * sliceCellM;
+              const distSq = (wx - cx) * (wx - cx) + (wz - cz) * (wz - cz);
+              const w = 1 / (distSq + sliceCellM * sliceCellM * 0.25);
+              wSum += w;
+              vSum += nb.level * w;
+            }
+          }
+          const blended = wSum > 0 ? vSum / wSum : (own?.level ?? area.waterY);
+          nodeLevel[idx] = blended;
+          if (inPoly[idx]) {
+            lvlSum += blended;
+            lvlCnt++;
+          }
+        }
+      }
+      finalLevel = lvlCnt > 0 ? lvlSum / lvlCnt : area.waterY;
+    }
+  }
+
+  if (!sliced) {
+    const queue = new Int32Array(total);
+    const visited = new Uint8Array(total);
+    const spill = doesLevelSpill(
+      nx, nz, inPoly, demH, outsideDropMask, area.waterY, maxHangM, queue, visited, x0, z0, cellM, sampleH,
+    );
+    if (spill) {
+      spilled = true;
+      if (doesLevelSpill(nx, nz, inPoly, demH, outsideDropMask, minIntH, maxHangM, queue, visited, x0, z0, cellM, sampleH)) {
+        contained = false;
+        return { ...empty, level: minIntH, spilled: true, contained: false };
+      }
+      let lo = Math.min(minIntH - maxHangM, area.waterY);
+      let hi = area.waterY;
+      for (let iter = 0; iter < 16; iter++) {
+        const mid = (lo + hi) * 0.5;
+        if (doesLevelSpill(nx, nz, inPoly, demH, outsideDropMask, mid, maxHangM, queue, visited, x0, z0, cellM, sampleH)) {
+          hi = mid;
+        } else {
+          lo = mid;
+        }
+      }
+      finalLevel = lo;
+    }
+    nodeLevel.fill(finalLevel);
+  }
+
+  // Build per-node state for exact triangle clipping against (level + eps) - demH >= 0
+  const nodes: GridNodeState[] = new Array(total);
+  for (let gz = 0; gz < nz; gz++) {
+    const wz = z0 + gz * cellM;
+    for (let gx = 0; gx < nx; gx++) {
+      const wx = x0 + gx * cellM;
+      const idx = gz * nx + gx;
+      const h = demH[idx];
+      const lvl = nodeLevel[idx];
+      const inside = inPoly[idx] === 1;
+      const validH = Number.isFinite(h);
+      const val = inside && validH ? (lvl + epsM) - h : -1;
+      let shore = 0.28;
+      if (outsideDropMask[idx]) {
+        shore = 0.14;
+      } else if (validH && inside) {
+        const depth = lvl - h;
+        shore = depth <= 0.15 ? 0.12 : 0.28;
+      }
+      nodes[idx] = { x: wx, z: wz, demH: h, inPoly: inside, level: lvl, val, shore };
+    }
+  }
+
+  const pos: number[] = [];
+  const uv: number[] = [];
+  const shoreArr: number[] = [];
+  const idxOut: number[] = [];
+
+  const isVertexHanging = (x: number, y: number, z: number, onEdge: boolean): boolean => {
+    if (!onEdge) return false;
+    const h = sampleH(x, z);
+    return h !== null && Number.isFinite(h) && y - h > maxHangM + 1e-3;
+  };
+
+  const emitTri = (
+    a: { x: number; y: number; z: number; shore: number; edge: boolean },
+    b: { x: number; y: number; z: number; shore: number; edge: boolean },
+    c: { x: number; y: number; z: number; shore: number; edge: boolean },
+  ) => {
+    if (pos.length / 3 + 3 > maxVerts) return;
+    if (
+      isVertexHanging(a.x, a.y, a.z, a.edge) ||
+      isVertexHanging(b.x, b.y, b.z, b.edge) ||
+      isVertexHanging(c.x, c.y, c.z, c.edge)
+    ) {
+      return;
+    }
+    const base = pos.length / 3;
+    pos.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+    uv.push(a.x * 0.035, a.z * 0.035, b.x * 0.035, b.z * 0.035, c.x * 0.035, c.z * 0.035);
+    shoreArr.push(a.shore, b.shore, c.shore);
+    // Winding verified for +Y upward normal in Three.js XZ (+X east, +Z south)
+    idxOut.push(base, base + 1, base + 2);
+  };
+
+  const interp = (a: GridNodeState, b: GridNodeState) => {
+    const denom = a.val - b.val;
+    const t = Math.abs(denom) > 1e-6 ? Math.max(0, Math.min(1, a.val / denom)) : 0.5;
+    return {
+      x: a.x + (b.x - a.x) * t,
+      y: a.level + (b.level - a.level) * t,
+      z: a.z + (b.z - a.z) * t,
+      shore: 0.04,
+      edge: true,
+    };
+  };
+
+  const asVert = (n: GridNodeState) => ({
+    x: n.x,
+    y: n.level,
+    z: n.z,
+    shore: n.shore,
+    edge: !n.inPoly || n.shore < 0.16,
+  });
+
+  const clipTri = (a: GridNodeState, b: GridNodeState, c: GridNodeState) => {
+    if (!a.inPoly && !b.inPoly && !c.inPoly) return;
+    const ia = a.val >= 0;
+    const ib = b.val >= 0;
+    const ic = c.val >= 0;
+    const cnt = (ia ? 1 : 0) + (ib ? 1 : 0) + (ic ? 1 : 0);
+    if (cnt === 0) return;
+    if (cnt === 3) {
+      emitTri(asVert(a), asVert(b), asVert(c));
+      return;
+    }
+    if (cnt === 1) {
+      // Rotate so `in0` is the lone wet vertex while preserving +Y winding
+      const [v0, v1, v2] = ia ? [a, b, c] : ib ? [b, c, a] : [c, a, b];
+      emitTri(asVert(v0), interp(v0, v1), interp(v0, v2));
+      return;
+    }
+    // cnt === 2: rotate so `out0` is the lone dry vertex while preserving +Y winding
+    const [vOut, v1, v2] = !ia ? [a, b, c] : !ib ? [b, c, a] : [c, a, b];
+    const p1 = interp(v1, vOut);
+    const p2 = interp(v2, vOut);
+    emitTri(asVert(v1), asVert(v2), p2);
+    emitTri(asVert(v1), p2, p1);
+  };
+
+  for (let gz = 0; gz < nz - 1; gz++) {
+    for (let gx = 0; gx < nx - 1; gx++) {
+      const i00 = gz * nx + gx;
+      const i10 = i00 + 1;
+      const i01 = i00 + nx;
+      const i11 = i01 + 1;
+      // +Y upward winding in XZ: (0,0) -> (0,1) -> (1,1) and (0,0) -> (1,1) -> (1,0)
+      clipTri(nodes[i00], nodes[i01], nodes[i11]);
+      clipTri(nodes[i00], nodes[i11], nodes[i10]);
+      if (pos.length / 3 >= maxVerts) break;
+    }
+    if (pos.length / 3 >= maxVerts) break;
+  }
+
+  return {
+    pos: new Float32Array(pos),
+    uv: new Float32Array(uv),
+    shore: new Float32Array(shoreArr),
+    idx: new Uint32Array(idxOut),
+    level: finalLevel,
+    spilled,
+    contained,
+    sliced,
+    sliceCount,
+    isFlat: false,
+  };
+}
+
+/**
+ * Resolves and caches world-space water levels keyed by feature ID + geometry signature
+ * so rivers and lakes stay continuous across chunk borders without retaining stale bad levels.
+ */
+export interface ResolveLakeLevelOptions {
+  sig?: string;
+  coverage?: number;
+  precomputedLevel?: number;
+}
+
+export interface ResolveRiverProfileOptions {
+  /** Upper cap (m) overriding default max of 6 m for how far below centre ground water may sit. */
+  maxBelowGroundCapM?: number;
+}
+
+export interface RiverProfileResult {
+  pts: XZPt[];
+  ys: number[];
+  pending: boolean;
+  coverage: number;
+  clampedCount: number;
+  maxCutM: number;
+  sig: string;
+}
+
+/** Max allowed distance (m) river water may sit below local centre DEM height. */
+export function defaultRiverMaxBelowGroundM(halfWidthM: number, capM = 6): number {
+  return Math.min(Math.max(0.5, capM), 2.5 + 0.05 * Math.max(0, halfWidthM));
+}
+
+/** Computes a geometry+width+coverage signature for river profile cache validation. */
+export function computeRiverSignature(
+  worldPts: ReadonlyArray<XZPt>,
+  halfWidthM: number,
+  complete: boolean,
+): string {
+  const n = worldPts.length;
+  if (n === 0) return 'empty';
+  const q = (v: number) => Math.round(v / 8);
+  const p0 = worldPts[0];
+  const pm = worldPts[Math.floor(n / 2)];
+  const p1 = worldPts[n - 1];
+  const qw = Math.round(Math.max(0, halfWidthM) * 2);
+  return `n:${n}|${q(p0.x)},${q(p0.z)}|${q(pm.x)},${q(pm.z)}|${q(p1.x)},${q(p1.z)}|w:${qw}|${complete ? 'c' : 'p'}`;
+}
+
+/** Window-5 median filter over a 1D elevation array with edge clamping (zero slope bias at endpoints). */
+export function medianFilter5(values: ReadonlyArray<number>): number[] {
+  const n = values.length;
+  const out = new Array<number>(n);
+  const win = new Array<number>(5);
+  for (let i = 0; i < n; i++) {
+    for (let k = -2; k <= 2; k++) {
+      const idx = i + k < 0 ? 0 : i + k >= n ? n - 1 : i + k;
+      win[k + 2] = values[idx];
+    }
+    win.sort((a, b) => a - b);
+    out[i] = win[2];
+  }
+  return out;
+}
+
+/**
+ * Fits a monotonically non-increasing profile via Pool Adjacent Violators (isotonic regression).
+ * Unlike a running minimum, a single low outlier only pulls its local pool rather than the entire river.
+ */
+export function isotonicNonIncreasing(values: ReadonlyArray<number>): number[] {
+  const n = values.length;
+  if (n === 0) return [];
+  // Pool blocks: each stores weighted sum, count, start index, end index (inclusive)
+  const sums: number[] = [];
+  const counts: number[] = [];
+  const starts: number[] = [];
+  const ends: number[] = [];
+
+  for (let i = 0; i < n; i++) {
+    sums.push(values[i]);
+    counts.push(1);
+    starts.push(i);
+    ends.push(i);
+    while (sums.length >= 2) {
+      const k = sums.length - 1;
+      const prevMean = sums[k - 1] / counts[k - 1];
+      const curMean = sums[k] / counts[k];
+      // For non-increasing: prevMean >= curMean; if violated (prevMean < curMean), pool them
+      if (prevMean < curMean) {
+        sums[k - 1] += sums[k];
+        counts[k - 1] += counts[k];
+        ends[k - 1] = ends[k];
+        sums.pop();
+        counts.pop();
+        starts.pop();
+        ends.pop();
+      } else {
+        break;
+      }
+    }
+  }
+
+  const out = new Array<number>(n);
+  for (let b = 0; b < sums.length; b++) {
+    const mean = sums[b] / counts[b];
+    for (let i = starts[b]; i <= ends[b]; i++) {
+      out[i] = mean;
+    }
+  }
+  return out;
+}
+
+/** Maximum vertical cut allowed for a river channel (m): depthM + 1.0, hard-capped at 7 m. */
+export function maxRiverCutM(depthM: number): number {
+  return Math.min(7.0, Math.max(0, depthM) + 1.0);
+}
+
+/** Bank transition width (m) guaranteeing slope <= 35 deg for the capped cut height. */
+export function computeRiverBankOuterM(halfWidthM: number, depthM: number): number {
+  const cutMax = maxRiverCutM(depthM);
+  const minTransition = cutMax / Math.tan((35 * Math.PI) / 180); // ~1.428 * cutMax
+  return Math.max(0.5, halfWidthM) + Math.max(halfWidthM * 0.8, minTransition);
+}
+
 export class WorldWaterRegistry {
-  private readonly lakeLevels = new Map<number, number>();
-  private readonly riverProfiles = new Map<number, { pts: XZPt[]; ys: number[] }>();
+  private readonly lakeLevels = new Map<number, { level: number; sig: string }>();
+  private readonly riverProfiles = new Map<number, RiverProfileResult>();
 
   clear(): void {
     this.lakeLevels.clear();
     this.riverProfiles.clear();
   }
 
-  resolveLakeLevel(id: number, kind: WaterKind, shoreHeights: ReadonlyArray<number>): number {
+  resolveLakeLevel(
+    id: number,
+    kind: WaterKind,
+    shoreHeights: ReadonlyArray<number>,
+    opts: ResolveLakeLevelOptions = {},
+  ): number {
     if (kind === 'sea') {
-      this.lakeLevels.set(id, 0.0);
+      this.lakeLevels.set(id, { level: 0.0, sig: 'sea' });
       return 0.0;
     }
+    const sig = opts.sig ?? '';
+    const coverage = opts.coverage ?? 1.0;
     const cached = this.lakeLevels.get(id);
-    if (cached !== undefined) return cached;
-
-    if (shoreHeights.length === 0) {
-      this.lakeLevels.set(id, 0);
-      return 0;
+    if (cached && (sig === '' || cached.sig === sig)) {
+      return cached.level;
     }
-    const sorted = shoreHeights.slice().sort((a, b) => a - b);
-    // ~15th percentile minus 0.30 m keeps water safely inside banks on gentle slopes
-    const idx = Math.floor((sorted.length - 1) * 0.15);
-    const level = sorted[idx] - 0.3;
-    this.lakeLevels.set(id, level);
+
+    let level = opts.precomputedLevel;
+    if (level === undefined) {
+      if (shoreHeights.length === 0) {
+        level = 0;
+      } else {
+        const sorted = shoreHeights.slice().sort((a, b) => a - b);
+        level = medianOfSorted(sorted) - 0.15;
+      }
+    }
+
+    // Only cache when coverage is complete; otherwise return transient estimate without poisoning cache
+    if (coverage >= 0.999) {
+      this.lakeLevels.set(id, { level, sig });
+    } else if (cached && sig !== '' && cached.sig !== sig) {
+      this.lakeLevels.delete(id);
+    }
     return level;
   }
 
   getLakeLevel(id: number): number | undefined {
-    return this.lakeLevels.get(id);
+    return this.lakeLevels.get(id)?.level;
   }
 
   resolveRiverProfile(
     id: number,
     worldPts: ReadonlyArray<XZPt>,
-    sampleTerrain: (wx: number, wz: number) => number,
-  ): { pts: XZPt[]; ys: number[] } {
-    const cached = this.riverProfiles.get(id);
-    if (cached && cached.pts.length === worldPts.length) return cached;
-
+    sampleTerrain: (wx: number, wz: number) => number | null,
+    halfWidthM = 0,
+    opts: ResolveRiverProfileOptions = {},
+  ): RiverProfileResult {
     const n = worldPts.length;
-    if (n === 0) return { pts: [], ys: [] };
+    if (n === 0) {
+      return { pts: [], ys: [], pending: false, coverage: 0, clampedCount: 0, maxCutM: 0, sig: 'empty' };
+    }
 
-    const raw = worldPts.map((p) => sampleTerrain(p.x, p.z));
+    const completeSig = computeRiverSignature(worldPts, halfWidthM, true);
+    const cached = this.riverProfiles.get(id);
+    if (cached && cached.sig === completeSig) {
+      return cached;
+    }
+
+    // Sample nullable centre heights (no fabricated fallback constant!)
+    const rawCenter: Array<number | null> = new Array(n);
+    let validCount = 0;
+    for (let i = 0; i < n; i++) {
+      const h = sampleTerrain(worldPts[i].x, worldPts[i].z);
+      if (h !== null && Number.isFinite(h)) {
+        rawCenter[i] = h;
+        validCount++;
+      } else {
+        rawCenter[i] = null;
+      }
+    }
+
+    const coverage = validCount / n;
+    if (coverage < 0.7 || validCount === 0) {
+      if (cached) this.riverProfiles.delete(id);
+      return {
+        pts: worldPts.slice(),
+        ys: [],
+        pending: true,
+        coverage,
+        clampedCount: 0,
+        maxCutM: 0,
+        sig: computeRiverSignature(worldPts, halfWidthM, false),
+      };
+    }
+
+    // Compute cumulative arc length for gap interpolation and flow-direction regression
+    const cumS = new Float64Array(n);
+    for (let i = 1; i < n; i++) {
+      cumS[i] = cumS[i - 1] + Math.hypot(worldPts[i].x - worldPts[i - 1].x, worldPts[i].z - worldPts[i - 1].z);
+    }
+
+    // Fill missing gaps by linear interpolation between nearest valid neighbours
+    const hs = new Array<number>(n);
+    let firstValid = -1;
+    let lastValid = -1;
+    for (let i = 0; i < n; i++) {
+      if (rawCenter[i] !== null) {
+        if (firstValid < 0) firstValid = i;
+        lastValid = i;
+      }
+    }
+    for (let i = 0; i < firstValid; i++) hs[i] = rawCenter[firstValid]!;
+    for (let i = lastValid + 1; i < n; i++) hs[i] = rawCenter[lastValid]!;
+    let prevValid = firstValid;
+    for (let i = firstValid; i <= lastValid; i++) {
+      if (rawCenter[i] !== null) {
+        hs[i] = rawCenter[i]!;
+        if (i - prevValid > 1) {
+          const s0 = cumS[prevValid];
+          const s1 = cumS[i];
+          const span = Math.max(1e-6, s1 - s0);
+          const h0 = rawCenter[prevValid]!;
+          const h1 = rawCenter[i]!;
+          for (let j = prevValid + 1; j < i; j++) {
+            const t = (cumS[j] - s0) / span;
+            hs[j] = h0 + (h1 - h0) * t;
+          }
+        }
+        prevValid = i;
+      }
+    }
+
     let pts = worldPts.slice();
-    let hs = raw;
+    let orderedHs = hs;
 
-    // Reverse only if the OSM way clearly runs uphill (end significantly higher than start)
-    if (n >= 2 && hs[n - 1] - hs[0] > 1.5) {
-      pts = pts.slice().reverse();
-      hs = hs.slice().reverse();
+    // Choose flow direction via OLS regression of DEM elevation vs cumulative arc length along the whole way
+    if (n >= 2) {
+      let sumS = 0;
+      let sumH = 0;
+      for (let i = 0; i < n; i++) {
+        sumS += cumS[i];
+        sumH += orderedHs[i];
+      }
+      const meanS = sumS / n;
+      const meanH = sumH / n;
+      let cov = 0;
+      let varS = 0;
+      for (let i = 0; i < n; i++) {
+        const ds = cumS[i] - meanS;
+        cov += ds * (orderedHs[i] - meanH);
+        varS += ds * ds;
+      }
+      let slope = varS > 1e-6 ? cov / varS : 0;
+      // Tie-breaker for near-flat ways: compare total downhill vs uphill step sums
+      if (Math.abs(slope) < 1e-4) {
+        let down = 0;
+        let up = 0;
+        for (let i = 1; i < n; i++) {
+          const d = orderedHs[i] - orderedHs[i - 1];
+          if (d < 0) down -= d;
+          else up += d;
+        }
+        slope = up - down;
+      }
+      if (slope > 0) {
+        pts = pts.slice().reverse();
+        orderedHs = orderedHs.slice().reverse();
+      }
     }
 
-    // Light 3-tap smoothing before monotonic enforcement to reduce DEM pixel jitter
-    const smoothed = hs.slice();
-    for (let i = 1; i < n - 1; i++) {
-      smoothed[i] = hs[i - 1] * 0.25 + hs[i] * 0.5 + hs[i + 1] * 0.25;
+    // 1. Median-filter centre heights (window 5) to reject isolated low/high outliers
+    const med = medianFilter5(orderedHs);
+    const recessed = med.map((h) => h - 0.35);
+
+    // 2. Fit a non-increasing profile downstream via isotonic regression (Pool Adjacent Violators)
+    const iso = isotonicNonIncreasing(recessed);
+
+    // 3. Clamp each point so water is never more than RIVER_MAX_BELOW_GROUND_M below local centre ground
+    const maxBelow = defaultRiverMaxBelowGroundM(halfWidthM, opts.maxBelowGroundCapM ?? 6);
+    const ys = new Array<number>(n);
+    let clampedCount = 0;
+    for (let i = 0; i < n; i++) {
+      const floorY = orderedHs[i] - maxBelow;
+      if (iso[i] < floorY) {
+        ys[i] = floorY;
+        clampedCount++;
+      } else {
+        ys[i] = iso[i];
+      }
     }
 
-    // Monotonic non-increasing downstream, slightly recessed below bank DEM
-    const mono = enforceMonotonicProfile(smoothed);
-    const ys = mono.map((h) => h - 0.35);
-    const profile = { pts, ys };
-    this.riverProfiles.set(id, profile);
-    return profile;
+    const isComplete = coverage >= 0.999;
+    const sig = computeRiverSignature(worldPts, halfWidthM, isComplete);
+    const result: RiverProfileResult = {
+      pts,
+      ys,
+      pending: false,
+      coverage,
+      clampedCount,
+      maxCutM: 0,
+      sig,
+    };
+
+    // Only cache complete profiles so partial estimates never stick permanently
+    if (isComplete) {
+      this.riverProfiles.set(id, result);
+    } else if (cached && cached.sig !== sig) {
+      this.riverProfiles.delete(id);
+    }
+    return result;
   }
 }
 
@@ -692,7 +1881,9 @@ export interface AreaCarveBody {
   waterKind: WaterKind;
   waterY: number;
   maxDepthM: number;
+  maxCutM: number;
   bankFalloffM: number;
+  steep?: boolean;
   outer: XZPt[];
   inners: XZPt[][];
   minX: number;
@@ -889,7 +2080,12 @@ function evalCarveAgainstList(
         const edgeBed = waterY - body.depthM * 0.45;
         riverTarget = edgeBed + (baseH - edgeBed) * smoothstep01(u);
       }
-      if (riverTarget < targetH) targetH = riverTarget;
+      // Cap total terrain lowered per point to depthM + 1.0 (max 7 m) so rivers never dig gorges
+      const rawCut = baseH - riverTarget;
+      if (rawCut <= 0) continue;
+      const cappedCut = Math.min(rawCut, maxRiverCutM(body.depthM));
+      const cappedTarget = baseH - cappedCut;
+      if (cappedTarget < targetH) targetH = cappedTarget;
     } else {
       const pad = body.bankFalloffM;
       if (
@@ -934,7 +2130,24 @@ function evalCarveAgainstList(
       } else {
         continue;
       }
-      if (areaTarget < targetH) targetH = areaTarget;
+      // Cap total terrain cut and smoothly fade out where ground rises far above waterY
+      // so hillsides never get carved into deep rectangular pits or abrupt cliff walls.
+      const rawCut = baseH - areaTarget;
+      if (rawCut <= 0) continue;
+      let cut = Math.min(rawCut, body.maxCutM);
+      const aboveWater = baseH - body.waterY;
+      if (aboveWater > 0) {
+        const fadeStart = body.maxCutM * 0.35;
+        if (aboveWater >= body.maxCutM) {
+          cut = 0;
+        } else if (aboveWater > fadeStart) {
+          const ft = (aboveWater - fadeStart) / Math.max(0.1, body.maxCutM - fadeStart);
+          cut *= 1 - smoothstep01(ft);
+        }
+      }
+      if (cut <= 0) continue;
+      const cappedTarget = baseH - cut;
+      if (cappedTarget < targetH) targetH = cappedTarget;
     }
   }
 
@@ -987,28 +2200,54 @@ export function computeWaterCarveDelta(
   return baseH > targetH ? baseH - targetH : 0;
 }
 
-export function buildAreaCarveBody(area: ResolvedWaterArea): AreaCarveBody {
+export function defaultAreaMaxCutM(kind: WaterKind): number {
+  switch (kind) {
+    case 'sea':
+      return 6.0;
+    case 'wetland':
+      return 1.5;
+    case 'reservoir':
+    case 'basin':
+      return 8.0;
+    default:
+      return 5.0;
+  }
+}
+
+export function buildAreaCarveBody(
+  area: ResolvedWaterArea,
+  opts?: { steep?: boolean; maxCutM?: number },
+): AreaCarveBody {
   const bb = bboxOfRing(area.outer);
   const span = Math.hypot(bb.maxX - bb.minX, bb.maxZ - bb.minZ);
-  const maxDepthM =
+  const steep = opts?.steep ?? false;
+  const baseMaxDepthM =
     area.kind === 'sea'
       ? 6.0
       : area.kind === 'wetland'
         ? 1.4
         : Math.max(1.8, Math.min(5.5, 1.5 + span * 0.015));
-  const bankFalloffM =
+  const maxDepthM = steep ? Math.min(baseMaxDepthM, 1.8) : baseMaxDepthM;
+  const baseMaxCutM = opts?.maxCutM ?? defaultAreaMaxCutM(area.kind);
+  const maxCutM = steep ? Math.min(baseMaxCutM, 2.5) : baseMaxCutM;
+  const baseBankFalloffM =
     area.kind === 'sea'
       ? 24
       : area.kind === 'wetland'
         ? 10
         : Math.max(12, Math.min(28, 10 + span * 0.04));
+  // Ensure bank slope stays <= ~35 deg even at peak smoothstep derivative (1.5 / tan(35 deg) ~= 2.14)
+  const minSlopeFalloffM = (maxCutM * 1.5) / 0.7;
+  const bankFalloffM = Math.max(baseBankFalloffM, minSlopeFalloffM);
   return {
     kind: 'area',
     id: area.id,
     waterKind: area.kind,
     waterY: area.waterY,
     maxDepthM,
+    maxCutM,
     bankFalloffM,
+    steep,
     outer: area.outer,
     inners: area.inners,
     ...bb,
@@ -1017,7 +2256,7 @@ export function buildAreaCarveBody(area: ResolvedWaterArea): AreaCarveBody {
 
 export function buildRiverCarveBodies(river: ResolvedWaterRiver): RiverCarveBody[] {
   const out: RiverCarveBody[] = [];
-  const bankOuterM = river.halfWidthM * 1.8;
+  const bankOuterM = computeRiverBankOuterM(river.halfWidthM, river.depthM);
   for (let i = 0; i < river.pts.length - 1; i++) {
     out.push({
       kind: 'river',

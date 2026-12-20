@@ -129,12 +129,11 @@ describe('overpass water coverage & waterModel', () => {
     expect(cachedAgain.ys).toEqual(prof.ys);
   });
 
-  it('sets lake level below shoreline low percentile and sea level strictly at 0', () => {
+  it('sets lake level to median shore minus 0.15 m and sea level strictly at 0', () => {
     const reg = new WorldWaterRegistry();
     const shore = [100, 102, 105, 110, 115, 120, 130, 140];
     const lakeY = reg.resolveLakeLevel(42, 'lake', shore);
-    expect(lakeY).toBeLessThan(shore[1]);
-    expect(lakeY).toBeCloseTo(102 - 0.3, 2);
+    expect(lakeY).toBeCloseTo(112.5 - 0.15, 2);
     // Border continuity across chunks
     expect(reg.resolveLakeLevel(42, 'lake', [500, 600])).toBeCloseTo(lakeY, 5);
     // Sea always at DEM 0
@@ -191,9 +190,9 @@ describe('overpass water coverage & waterModel', () => {
       inners: [],
     };
     const bodies = [buildAreaCarveBody(area)];
-    const centerDelta = computeWaterCarveDelta(200, 200, 105, bodies);
+    const centerDelta = computeWaterCarveDelta(200, 200, 100.2, bodies);
     const bankDelta = computeWaterCarveDelta(350, 200, 105, bodies);
-    expect(105 - centerDelta).toBeLessThan(area.waterY);
+    expect(100.2 - centerDelta).toBeLessThan(area.waterY);
     expect(bankDelta).toBe(0);
     expect(105 - bankDelta).toBeGreaterThan(area.waterY);
   });

@@ -19,6 +19,16 @@ export const MASK_CLOUD = 2;
 export const MASK_CLOUD_SHADOW = 3;
 export const MASK_AGRICULTURAL = 4;
 
+/** Tunable thresholds for DEM-gated imagery water classification (Task A). */
+export const WATER_CLASSIFY_TUNING = {
+  /** Max 3x3-smoothed DEM slope (deg) allowed for imagery-derived water pixels. */
+  WATER_MAX_SLOPE_DEG: 5,
+  /** Max p90-p10 elevation spread (m) for small imagery water components before span scaling. */
+  WATER_MAX_COMPONENT_SPREAD_M: 6,
+  /** Minimum pixel count at 256 px baseline for imagery water components. */
+  WATER_MIN_COMPONENT_PX: 6,
+} as const;
+
 export interface NaturalizeOptions {
   tile?: TileCoord;
   osm?: OsmChunkData;
@@ -1118,8 +1128,34 @@ export function naturalizeSatelliteBuffer(
     }
   }
 
-  // Water protection & improved imagery water classification (OSM hint + blue/dark/low-texture + DEM<=0 sea)
+  // Water protection & DEM-gated imagery water classification (OSM hint + blue/dark/low-texture + DEM<=0 sea)
+  let smoothedSlopeDeg: Float32Array | null = null;
+  if (slopeDeg) {
+    smoothedSlopeDeg = new Float32Array(total);
+    for (let y = 0; y < h; y++) {
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y < h - 1 ? y + 1 : h - 1;
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const x0 = x > 0 ? x - 1 : 0;
+        const x1 = x < w - 1 ? x + 1 : w - 1;
+        let sum = 0;
+        let cnt = 0;
+        for (let ny = y0; ny <= y1; ny++) {
+          const nrow = ny * w;
+          for (let nx = x0; nx <= x1; nx++) {
+            sum += slopeDeg[nrow + nx];
+            cnt++;
+          }
+        }
+        smoothedSlopeDeg[row + x] = sum / cnt;
+      }
+    }
+  }
+
   const isWater = new Uint8Array(total);
+  const isImageryWater = new Uint8Array(total);
+  const maxWaterSlopeDeg = WATER_CLASSIFY_TUNING.WATER_MAX_SLOPE_DEG;
   for (let i = 0; i < total; i++) {
     if (waterMask[i]) { isWater[i] = 1; continue; }
     const o = i * 4;
@@ -1129,16 +1165,99 @@ export function naturalizeSatelliteBuffer(
     const l = lum[i];
     const tx = localTex[i];
     const s = sat[i];
+    // DEM <= 0 m sea level with water-like smooth non-sand pixels (always preserved)
+    const isLowSea = Boolean(elev && elev[i] <= 0.25 && tx < 6.5 && b >= r - 4 && l < 150 && !(r > g + 6 && g > b + 6));
+    if (isLowSea) {
+      isWater[i] = 1;
+      continue;
+    }
     // Classic blue water
     const isBlue = b - r > 12 && b >= g - 4 && l < 155;
     // Deep dark water (ocean, shadowless rivers, muddy/teal Nile water) with very low texture
     const isDarkSmoothWater = l < 56 && b >= r - 2 && b >= g - 10 && tx < 5.5 && s < 0.45 && (2 * g - r - b) < 18;
     // Flat teal/cyan river or lagoon water
     const isTealSmoothWater = g - r > 6 && b - r > 4 && l >= 24 && l < 120 && tx < 6.0 && b >= g * 0.72;
-    // DEM <= 0 m sea level with water-like smooth non-sand pixels
-    const isLowSea = Boolean(elev && elev[i] <= 0.25 && tx < 6.5 && b >= r - 4 && l < 150 && !(r > g + 6 && g > b + 6));
-    if (isBlue || isDarkSmoothWater || isTealSmoothWater || isLowSea) {
-      isWater[i] = 1;
+    if (isBlue || isDarkSmoothWater || isTealSmoothWater) {
+      // Slope-gate imagery water when DEM is available; preserve legacy behavior when DEM is absent
+      if (!smoothedSlopeDeg || smoothedSlopeDeg[i] <= maxWaterSlopeDeg) {
+        isWater[i] = 1;
+        isImageryWater[i] = 1;
+      }
+    }
+  }
+
+  // Drop tiny imagery water specks and any imagery component spanning too much elevation (e.g. shaded ridges)
+  {
+    const visited = new Uint8Array(total);
+    const bfsQ = new Int32Array(total);
+    const minCompPx = Math.max(4, Math.round(WATER_CLASSIFY_TUNING.WATER_MIN_COMPONENT_PX * (w / 256) * (h / 256) * 0.5));
+    const cellM = Math.max(1, tileSizeM / w);
+    const maxSpreadBase = WATER_CLASSIFY_TUNING.WATER_MAX_COMPONENT_SPREAD_M;
+    const elevSampleBuf: number[] = [];
+
+    for (let start = 0; start < total; start++) {
+      if (!isImageryWater[start] || visited[start]) continue;
+      let head = 0;
+      let tail = 0;
+      bfsQ[tail++] = start;
+      visited[start] = 1;
+      let minX = w;
+      let maxX = 0;
+      let minY = h;
+      let maxY = 0;
+
+      while (head < tail) {
+        const idx = bfsQ[head++];
+        const py = Math.floor(idx / w);
+        const px = idx - py * w;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+
+        if (px > 0) {
+          const n = idx - 1;
+          if (isImageryWater[n] && !visited[n]) { visited[n] = 1; bfsQ[tail++] = n; }
+        }
+        if (px + 1 < w) {
+          const n = idx + 1;
+          if (isImageryWater[n] && !visited[n]) { visited[n] = 1; bfsQ[tail++] = n; }
+        }
+        if (py > 0) {
+          const n = idx - w;
+          if (isImageryWater[n] && !visited[n]) { visited[n] = 1; bfsQ[tail++] = n; }
+        }
+        if (py + 1 < h) {
+          const n = idx + w;
+          if (isImageryWater[n] && !visited[n]) { visited[n] = 1; bfsQ[tail++] = n; }
+        }
+      }
+
+      let drop = tail < minCompPx;
+      if (!drop && elev) {
+        const spanM = Math.max(maxX - minX + 1, maxY - minY + 1) * cellM;
+        const maxAllowedSpread = Math.max(maxSpreadBase, 0.02 * spanM);
+        elevSampleBuf.length = 0;
+        const step = Math.max(1, Math.floor(tail / 256));
+        for (let k = 0; k < tail; k += step) {
+          elevSampleBuf.push(elev[bfsQ[k]]);
+        }
+        elevSampleBuf.sort((a, b) => a - b);
+        const n = elevSampleBuf.length;
+        const p10 = elevSampleBuf[Math.floor((n - 1) * 0.1)];
+        const p90 = elevSampleBuf[Math.floor((n - 1) * 0.9)];
+        if (p90 - p10 > maxAllowedSpread) {
+          drop = true;
+        }
+      }
+
+      if (drop) {
+        for (let k = 0; k < tail; k++) {
+          const idx = bfsQ[k];
+          isWater[idx] = 0;
+          isImageryWater[idx] = 0;
+        }
+      }
     }
   }
 

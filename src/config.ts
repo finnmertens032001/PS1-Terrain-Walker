@@ -50,9 +50,12 @@ export interface AppConfig {
   RELIEF_BOOST_SCALE: number;          // Relief multiplier when enabled. Build-time only.
   ENABLE_RIVER_CARVING: boolean;       // OSM river gorge carving toggle. Rebuild-time only.
   RIVER_CARVE_DEPTH_M: number;         // Max river carve depth (m). Rebuild-time only.
+  RIVER_MAX_BELOW_GROUND_M: number;    // Upper cap (m) for river profile below centre ground (auto 2.5+0.05*halfW). Rebuild-time only.
   ENABLE_WATER_3D: boolean;            // Merged 3D water surface rendering toggle. Low (1 draw call).
   ENABLE_WATER_CARVING: boolean;       // Carve river channels & lake basins into terrain. Rebuild-time only.
   WATER_QUALITY: 0 | 1 | 2;            // 0=low, 1=med, 2=high water mesh detail & vertex cap.
+  WATER_MAX_SLOPE_DEG: number;         // Max smoothed DEM slope (deg) for imagery water pixels. One-time CPU cost.
+  WATER_MAX_COMPONENT_SPREAD_M: number; // Max p90-p10 elevation spread (m) for imagery water patches. One-time CPU cost.
   FPS_FALLBACK_THRESHOLD: number;      // FPS threshold for shedding quality. Free.
   FPS_FALLBACK_SECONDS: number;        // Sustained low-FPS duration before shedding. Free.
   TREE_LINE_M: number;                 // Alpine treeline elevation (m). Free.
@@ -200,9 +203,12 @@ export const DEFAULT_CONFIG: AppConfig = {
   RELIEF_BOOST_SCALE: 1.45,
   ENABLE_RIVER_CARVING: true,
   RIVER_CARVE_DEPTH_M: 4.5,
+  RIVER_MAX_BELOW_GROUND_M: 6,
   ENABLE_WATER_3D: true,
   ENABLE_WATER_CARVING: true,
   WATER_QUALITY: 1,
+  WATER_MAX_SLOPE_DEG: 5,
+  WATER_MAX_COMPONENT_SPREAD_M: 6,
   FPS_FALLBACK_THRESHOLD: 45,
   FPS_FALLBACK_SECONDS: 3,
   TREE_LINE_M: 1800,

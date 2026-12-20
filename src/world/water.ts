@@ -10,6 +10,8 @@
 import * as THREE from 'three';
 import type { DayKeyframeConfig } from '../config';
 import {
+  AREA_WATER_CONFORM_TUNING,
+  buildConformingAreaMeshXZ,
   simplifyPolyline,
   type ResolvedWaterArea,
   type ResolvedWaterRiver,
@@ -40,13 +42,16 @@ interface QualityPreset {
   dpTolM: number;
   maxVertsPerChunk: number;
   maxRiverPts: number;
+  gridCellM: number;
 }
 
 const WATER_QUALITY_PRESETS: Record<0 | 1 | 2, QualityPreset> = {
-  0: { dpTolM: 18, maxVertsPerChunk: 1500, maxRiverPts: 140 },
-  1: { dpTolM: 8, maxVertsPerChunk: 4000, maxRiverPts: 320 },
-  2: { dpTolM: 3, maxVertsPerChunk: 8000, maxRiverPts: 640 },
+  0: { dpTolM: 18, maxVertsPerChunk: 1500, maxRiverPts: 140, gridCellM: 16 },
+  1: { dpTolM: 8, maxVertsPerChunk: 4000, maxRiverPts: 320, gridCellM: 14 },
+  2: { dpTolM: 3, maxVertsPerChunk: 8000, maxRiverPts: 640, gridCellM: 12 },
 };
+
+type SamplePreCarveFn = (wx: number, wz: number) => number | null;
 
 function stripClosingDup(ring: ReadonlyArray<XZPt>): XZPt[] {
   if (ring.length >= 2) {
@@ -57,6 +62,44 @@ function stripClosingDup(ring: ReadonlyArray<XZPt>): XZPt[] {
   return ring.slice();
 }
 
+/**
+ * Pulls a river bank vertex inward along the cross-section unit normal (ux, uz) toward the
+ * centreline until its vertical hang above ground is <= maxHangM. Leaves banks untouched when
+ * ground is above water or missing.
+ */
+export function clampRiverRibbonBankOffset(
+  px: number,
+  pz: number,
+  waterY: number,
+  ux: number,
+  uz: number,
+  halfWidthM: number,
+  sampleH?: (wx: number, wz: number) => number | null,
+  maxHangM = AREA_WATER_CONFORM_TUNING.RIVER_MAX_BANK_HANG_M,
+): number {
+  if (!sampleH || halfWidthM <= 0) return halfWidthM;
+  const gEdge = sampleH(px + ux * halfWidthM, pz + uz * halfWidthM);
+  if (gEdge === null || !Number.isFinite(gEdge) || waterY - gEdge <= maxHangM) {
+    return halfWidthM;
+  }
+  const gCenter = sampleH(px, pz);
+  if (gCenter === null || !Number.isFinite(gCenter) || waterY - gCenter > maxHangM) {
+    return 0;
+  }
+  let lo = 0;
+  let hi = halfWidthM;
+  for (let iter = 0; iter < 10; iter++) {
+    const mid = (lo + hi) * 0.5;
+    const gMid = sampleH(px + ux * mid, pz + uz * mid);
+    if (gMid !== null && Number.isFinite(gMid) && waterY - gMid > maxHangM) {
+      hi = mid;
+    } else {
+      lo = mid;
+    }
+  }
+  return lo;
+}
+
 export class WaterSystem {
   readonly detector = new WaterMeshDetector();
   private readonly group = new THREE.Group();
@@ -64,7 +107,7 @@ export class WaterSystem {
   private readonly mergedGeo: THREE.BufferGeometry;
   private readonly surfaceMat: THREE.MeshLambertMaterial;
   private readonly chunkBuffers = new Map<string, ChunkWaterBuffer>();
-  private readonly chunkInputs = new Map<string, { areas: ResolvedWaterArea[]; rivers: ResolvedWaterRiver[] }>();
+  private readonly chunkInputs = new Map<string, { areas: ResolvedWaterArea[]; rivers: ResolvedWaterRiver[]; sampleH?: SamplePreCarveFn }>();
   private onBoundsChangedCb?: (bounds: WaterMeshBounds) => void;
   private readonly uSkyReflect = { value: new THREE.Color(0xbcd4e8) };
   private readonly uSunDir = { value: new THREE.Vector3(0.4, 0.7, 0.3) };
@@ -212,7 +255,7 @@ export class WaterSystem {
     if (this.quality === q) return;
     this.quality = q;
     for (const [key, inp] of this.chunkInputs.entries()) {
-      const buf = this.buildChunkBuffer(inp.areas, inp.rivers, q);
+      const buf = this.buildChunkBuffer(inp.areas, inp.rivers, q, inp.sampleH);
       if (buf) {
         this.chunkBuffers.set(key, buf);
         const dirtyBounds = this.detector.setChunkMesh(key, buf.pos, buf.idx);
@@ -239,6 +282,7 @@ export class WaterSystem {
     key: string,
     areas: ReadonlyArray<ResolvedWaterArea>,
     rivers: ReadonlyArray<ResolvedWaterRiver>,
+    sampleH?: SamplePreCarveFn,
   ): void {
     if (areas.length === 0 && rivers.length === 0) {
       this.removeChunk(key);
@@ -246,8 +290,8 @@ export class WaterSystem {
     }
     const aCopy = areas.slice();
     const rCopy = rivers.slice();
-    this.chunkInputs.set(key, { areas: aCopy, rivers: rCopy });
-    const buf = this.buildChunkBuffer(aCopy, rCopy, this.quality);
+    this.chunkInputs.set(key, { areas: aCopy, rivers: rCopy, sampleH });
+    const buf = this.buildChunkBuffer(aCopy, rCopy, this.quality, sampleH);
     if (buf) {
       this.chunkBuffers.set(key, buf);
       const dirtyBounds = this.detector.setChunkMesh(key, buf.pos, buf.idx);
@@ -264,6 +308,7 @@ export class WaterSystem {
     areas: ReadonlyArray<ResolvedWaterArea>,
     rivers: ReadonlyArray<ResolvedWaterRiver>,
     quality: 0 | 1 | 2,
+    sampleH?: SamplePreCarveFn,
   ): ChunkWaterBuffer | null {
     const preset = WATER_QUALITY_PRESETS[quality];
     const pos: number[] = [];
@@ -276,6 +321,30 @@ export class WaterSystem {
     // 1. Area water polygons (lakes, seas, riverbanks, reservoirs, wetlands, imagery-derived)
     for (const a of areas) {
       if (vertCount >= preset.maxVertsPerChunk) break;
+      // Non-sea areas with a pre-carve DEM sampler use terrain-conforming marching clipping + spill check
+      if (a.kind !== 'sea' && sampleH) {
+        const remainingVerts = preset.maxVertsPerChunk - vertCount;
+        const conf = buildConformingAreaMeshXZ(a, sampleH, {
+          cellSizeM: preset.gridCellM,
+          maxVerts: Math.max(64, Math.min(remainingVerts, Math.floor(preset.maxVertsPerChunk * 0.75))),
+        });
+        if (!conf.isFlat) {
+          if (!conf.contained || conf.idx.length === 0) continue;
+          const baseVert = vertCount;
+          const cVerts = conf.pos.length / 3;
+          if (baseVert + cVerts > preset.maxVertsPerChunk) continue;
+          for (let i = 0; i < conf.pos.length; i++) pos.push(conf.pos[i]);
+          for (let i = 0; i < conf.uv.length; i++) uv.push(conf.uv[i]);
+          for (let i = 0; i < conf.shore.length; i++) shore.push(conf.shore[i]);
+          for (let i = 0; i < conf.idx.length; i++) idx.push(baseVert + conf.idx[i]);
+          const sampleStride = Math.max(1, Math.floor(cVerts / 24));
+          for (let i = 0; i < cVerts && samples.length < 36; i += sampleStride) {
+            samples.push({ x: conf.pos[i * 3], y: conf.pos[i * 3 + 1], z: conf.pos[i * 3 + 2] });
+          }
+          vertCount += cVerts;
+          continue;
+        }
+      }
       const outerSimp = simplifyPolyline(a.outer, preset.dpTolM, Math.min(220, preset.maxVertsPerChunk - vertCount));
       const outerClean = stripClosingDup(outerSimp);
       if (outerClean.length < 3) continue;
@@ -350,14 +419,17 @@ export class WaterSystem {
         const dx = next.x - prev.x;
         const dz = next.z - prev.z;
         const len = Math.max(1e-4, Math.hypot(dx, dz));
-        const nx = (-dz / len) * halfW;
-        const nz = (dx / len) * halfW;
+        const ux = -dz / len;
+        const uz = dx / len;
         if (i > 0) dist += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].z - pts[i - 1].z);
         const vCoord = dist * 0.03;
         const y = ys[i];
         const p = pts[i];
 
-        pos.push(p.x - nx, y, p.z - nz);
+        const leftOff = clampRiverRibbonBankOffset(p.x, p.z, y, -ux, -uz, halfW, sampleH);
+        const rightOff = clampRiverRibbonBankOffset(p.x, p.z, y, ux, uz, halfW, sampleH);
+
+        pos.push(p.x - ux * leftOff, y, p.z - uz * leftOff);
         uv.push(0, vCoord);
         shore.push(0.05);
 
@@ -365,7 +437,7 @@ export class WaterSystem {
         uv.push(0.5, vCoord);
         shore.push(1.0);
 
-        pos.push(p.x + nx, y, p.z + nz);
+        pos.push(p.x + ux * rightOff, y, p.z + uz * rightOff);
         uv.push(1, vCoord);
         shore.push(0.05);
 
