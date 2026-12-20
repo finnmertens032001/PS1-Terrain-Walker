@@ -1,11 +1,12 @@
 /**
  * Automatic quality fallback tracker.
  * Shed order (cheapest visual impact first):
- *   1. Life effects (birds/particles/mist/smoke) -> OFF
+ *   1. Life effects (birds/particles/mist/smoke) -> OFF (gently trims forest density)
  *   2. Cloud detail (2 -> 1 -> 0)
- *   3. Shadows (REAL -> BLOB -> OFF)
- *   4. Draw distance radius
+ *   3. Shadows (REAL -> BLOB -> OFF) (trims forest density & ring radius)
+ *   4. Draw distance radius (further trims forest density & radius)
  *   5. Internal framebuffer resolution
+ *   6. Extra forest density/radius shed if FPS stays low
  */
 
 import type { ShadowMode } from '../config';
@@ -16,6 +17,8 @@ export interface QualityState {
   lifeEnabled: boolean;
   cloudDetailLevel: 0 | 1 | 2;
   shadowMode: ShadowMode;
+  forestDensityScale: number;
+  forestRadiusScale: number;
   avgFps: number;
   tier: number;
 }
@@ -31,6 +34,8 @@ export class QualityGuard {
   private lifeEnabled = true;
   private cloudDetailLevel: 0 | 1 | 2;
   private shadowMode: ShadowMode;
+  private forestDensityScale = 1.0;
+  private forestRadiusScale = 1.0;
   private tier = 0;
   private belowTimer = 0;
   private accumTime = 0;
@@ -79,6 +84,7 @@ export class QualityGuard {
         this.belowTimer = 0;
         if (this.lifeEnabled) {
           this.lifeEnabled = false;
+          this.forestDensityScale = Math.min(this.forestDensityScale, 0.85);
           this.tier += 1;
           return this.getState();
         }
@@ -89,21 +95,32 @@ export class QualityGuard {
         }
         if (this.shadowMode === 'REAL') {
           this.shadowMode = 'BLOB';
+          this.forestDensityScale = Math.min(this.forestDensityScale, 0.78);
           this.tier += 1;
           return this.getState();
         }
         if (this.shadowMode === 'BLOB') {
           this.shadowMode = 'OFF';
+          this.forestDensityScale = Math.min(this.forestDensityScale, 0.68);
+          this.forestRadiusScale = Math.min(this.forestRadiusScale, 0.85);
           this.tier += 1;
           return this.getState();
         }
         if (this.drawRadius > 1) {
           this.drawRadius -= 1;
+          this.forestDensityScale = Math.min(this.forestDensityScale, 0.55);
+          this.forestRadiusScale = Math.min(this.forestRadiusScale, 0.72);
           this.tier += 1;
           return this.getState();
         }
         if (this.resScale > 0.65) {
           this.resScale = Math.max(0.625, Number((this.resScale - 0.125).toFixed(3)));
+          this.tier += 1;
+          return this.getState();
+        }
+        if (this.forestDensityScale > 0.35) {
+          this.forestDensityScale = Math.max(0.35, Number((this.forestDensityScale - 0.15).toFixed(2)));
+          this.forestRadiusScale = Math.max(0.55, Number((this.forestRadiusScale - 0.12).toFixed(2)));
           this.tier += 1;
           return this.getState();
         }
@@ -121,6 +138,8 @@ export class QualityGuard {
     this.lifeEnabled = true;
     this.cloudDetailLevel = cloudDetail ?? this.initialCloudDetail;
     this.shadowMode = shadowMode ?? this.initialShadowMode;
+    this.forestDensityScale = 1.0;
+    this.forestRadiusScale = 1.0;
     this.tier = 0;
     this.belowTimer = 0;
     this.accumTime = 0;
@@ -135,6 +154,8 @@ export class QualityGuard {
       lifeEnabled: this.lifeEnabled,
       cloudDetailLevel: this.cloudDetailLevel,
       shadowMode: this.shadowMode,
+      forestDensityScale: this.forestDensityScale,
+      forestRadiusScale: this.forestRadiusScale,
       avgFps: this.avgFps,
       tier: this.tier,
     };

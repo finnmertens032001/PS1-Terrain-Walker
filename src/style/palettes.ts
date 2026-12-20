@@ -13,18 +13,34 @@ export const EARTHY_TERRAIN_PALETTE: ReadonlyArray<RGB> = [
   [36, 36, 16],
   [36, 48, 26],
   [36, 60, 36],
-  // Mid olives, moss, muted meadow
+  [42, 66, 30],
+  // Mid olives, moss, muted meadow & scrub
   [48, 56, 30],
+  [52, 64, 34],
   [60, 60, 36],
   [54, 70, 34],
+  [60, 82, 38],
+  [66, 86, 48],
   [72, 74, 44],
+  [76, 98, 46],
   [84, 92, 50],
-  // Dirt, mud, clay, dry grass
+  [96, 108, 60],
+  // Lighter meadow, sun-lit grass, scrub & dry grass (luminance ~90-140)
+  [84, 110, 52],
+  [98, 122, 62],
+  [108, 134, 68],
+  [120, 142, 78],
+  [112, 124, 66],
+  [128, 134, 78],
+  [138, 136, 86],
+  [148, 142, 96],
+  // Dirt, mud, clay, bare earth, dry grass
   [54, 42, 30],
   [74, 58, 40],
   [94, 76, 52],
   [112, 92, 66],
   [124, 108, 76],
+  [138, 118, 86],
   // Stone, slate, scree, gravel
   [46, 48, 48],
   [66, 68, 66],

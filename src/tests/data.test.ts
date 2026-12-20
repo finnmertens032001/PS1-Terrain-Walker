@@ -86,12 +86,39 @@ describe('overpass & cache', () => {
             { lat: 46.6, lon: 25.0 },
           ],
         },
+        {
+          type: 'way',
+          id: 4,
+          tags: { landuse: 'forest' },
+          geometry: [
+            { lat: 46.61, lon: 25.0 },
+            { lat: 46.61, lon: 25.01 },
+            { lat: 46.62, lon: 25.01 },
+            { lat: 46.61, lon: 25.0 },
+          ],
+        },
+        {
+          type: 'way',
+          id: 5,
+          tags: { natural: 'scrub' },
+          geometry: [
+            { lat: 46.62, lon: 25.0 },
+            { lat: 46.62, lon: 25.005 },
+            { lat: 46.625, lon: 25.005 },
+            { lat: 46.62, lon: 25.0 },
+          ],
+        },
       ],
     });
     expect(parsed.roads).toHaveLength(1);
     expect(parsed.water).toHaveLength(1);
     expect(parsed.buildings).toHaveLength(1);
     expect(parsed.buildings[0].levels).toBe(3);
+    expect(parsed.woodland).toHaveLength(2);
+    expect(parsed.woodland?.[0].kind).toBe('forest');
+    expect(parsed.woodland?.[1].kind).toBe('scrub');
+    expect(parsed.areas ?? []).toHaveLength(0);
+    expect(parsed.agricultural ?? []).toHaveLength(0);
   });
 
   it('evicts least-recently-used entries in LruCache', () => {

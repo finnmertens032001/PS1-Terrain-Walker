@@ -122,3 +122,48 @@ export async function fetchImageryTile(
 ): Promise<RgbaImage> {
   return decoder.decodeUrl(esriImageryUrl(tile.z, tile.x, tile.y), signal);
 }
+
+/** Returns child tile coordinates `deltaZoom` levels deeper (e.g. 4x4 at z+2). */
+export function childTilesFor(tile: TileCoord, deltaZoom = 2): { gridSize: number; tiles: TileCoord[] } {
+  const gridSize = 1 << deltaZoom;
+  const z = tile.z + deltaZoom;
+  const tiles: TileCoord[] = [];
+  for (let dy = 0; dy < gridSize; dy++) {
+    for (let dx = 0; dx < gridSize; dx++) {
+      tiles.push({ z, x: tile.x * gridSize + dx, y: tile.y * gridSize + dy });
+    }
+  }
+  return { gridSize, tiles };
+}
+
+/** Stitches a row-major `gridSize x gridSize` array of equal-sized RGBA tiles into one image. */
+export function stitchTileGrid(tiles: ReadonlyArray<RgbaImage>, gridSize: number): RgbaImage {
+  if (tiles.length !== gridSize * gridSize || tiles.length === 0) {
+    throw new Error(`Expected ${gridSize * gridSize} tiles to stitch, got ${tiles.length}`);
+  }
+  const tw = tiles[0].width;
+  const th = tiles[0].height;
+  const outW = tw * gridSize;
+  const outH = th * gridSize;
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  const rowBytes = tw * 4;
+
+  for (let gy = 0; gy < gridSize; gy++) {
+    for (let gx = 0; gx < gridSize; gx++) {
+      const tile = tiles[gy * gridSize + gx];
+      if (tile.width !== tw || tile.height !== th) {
+        throw new Error(`Tile size mismatch during stitch: expected ${tw}x${th}, got ${tile.width}x${tile.height}`);
+      }
+      const dstXOffset = gx * tw * 4;
+      const dstYBase = gy * th;
+      for (let y = 0; y < th; y++) {
+        const srcStart = y * rowBytes;
+        const dstStart = (dstYBase + y) * outW * 4 + dstXOffset;
+        out.set(tile.data.subarray(srcStart, srcStart + rowBytes), dstStart);
+      }
+    }
+  }
+
+  return { width: outW, height: outH, data: out };
+}
+

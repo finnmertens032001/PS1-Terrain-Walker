@@ -64,6 +64,22 @@ export interface AppConfig {
   MAX_DRAW_CALLS_BUDGET: number;       // HUD budget warning threshold. Free.
   SAT_DESATURATE: number;              // Satellite desaturation (lower = greener/warmer). One-time.
   SAT_DITHER_STRENGTH: number;         // Satellite Bayer dither strength. One-time.
+  ENABLE_NATURALIZE: boolean;          // Remove baked cities, roads, clouds & shadows from satellite tiles. One-time CPU cost.
+  ENABLE_NATURALIZE_FARMLAND: boolean; // Remove rectangular farmland/crop fields & rewild into natural biomes. One-time CPU cost.
+  NATURALIZE_CLOUD_STRENGTH: number;   // Cloud/shadow detection sensitivity (0..1). One-time CPU cost.
+  NATURALIZE_URBAN_STRENGTH: number;   // Artificial surface heuristic sensitivity (0..1). One-time CPU cost.
+  NATURALIZE_FARMLAND_STRENGTH: number; // Farmland region heuristic sensitivity (0..1). One-time CPU cost.
+  ENABLE_OSM_ROADS_3D: boolean;        // Render 3D paved OSM roads & street lamps (default false).
+  ENABLE_OSM_BUILDINGS_3D: boolean;    // Render 3D OSM buildings & chimney smoke (default false).
+
+  // Dense 3-band streamed forest LOD
+  ENABLE_DENSE_FOREST: boolean;        // Enable high-density 3-band streamed forests (near + mid + terrain shader).
+  FOREST_DENSITY_SCALE: number;        // Forest density multiplier (0.2..1.8). Quadratic near-band tree count.
+  FOREST_NEAR_RADIUS_M: number;        // Individual crossed-card tree + trunk cutoff (m). High vert/fill cost.
+  FOREST_MID_RADIUS_M: number;         // Multi-tree clump billboard outer cutoff (m). Medium vert cost.
+  MAX_NEAR_TREES: number;              // Hard cap on pooled near-band trees (~15-25k). Caps CPU/GPU cost.
+  MAX_MID_CLUMPS: number;              // Hard cap on pooled mid-band clumps (~20-30k). Caps CPU/GPU cost.
+  ENABLE_TREE_COLLISION: boolean;      // Trunk push-out & thick undergrowth movement slowdown. Free.
 
   // Phase A — Time of Day & Lighting
   DEFAULT_START_HOUR: number;          // Initial clock time (10:30 sunny morning). Free.
@@ -161,7 +177,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   FETCH_CONCURRENCY: 4,
   OVERPASS_PAUSE_MS: 1800,
   MAX_POINT_LIGHTS: 8,
-  SAT_TEX_SIZE: 256,
+  SAT_TEX_SIZE: 512,
   DITHER_STRENGTH: 0.28,
   QUANTIZE_BITS: 6,
   EXPOSURE_LIFT: 1.04,
@@ -190,10 +206,26 @@ export const DEFAULT_CONFIG: AppConfig = {
   SLIDE_SLOPE_DEG: 56,
   DEFAULT_LAT: 46.6535098,
   DEFAULT_LON: 25.0293113,
-  MAX_TRIANGLES_BUDGET: 200_000,
+  // Pooled instanced forest (NEAR + MID bands, frustum-culled by 64m/128m cells) keeps draw calls ~10
+  // while dense visible stands typically render 160k-260k triangles at 640x360.
+  MAX_TRIANGLES_BUDGET: 280_000,
   MAX_DRAW_CALLS_BUDGET: 150,
   SAT_DESATURATE: 0.14,
   SAT_DITHER_STRENGTH: 0.28,
+  ENABLE_NATURALIZE: true,
+  ENABLE_NATURALIZE_FARMLAND: true,
+  NATURALIZE_CLOUD_STRENGTH: 0.75,
+  NATURALIZE_URBAN_STRENGTH: 0.75,
+  NATURALIZE_FARMLAND_STRENGTH: 0.8,
+  ENABLE_OSM_ROADS_3D: false,
+  ENABLE_OSM_BUILDINGS_3D: false,
+  ENABLE_DENSE_FOREST: true,
+  FOREST_DENSITY_SCALE: 1.0,
+  FOREST_NEAR_RADIUS_M: 150,
+  FOREST_MID_RADIUS_M: 700,
+  MAX_NEAR_TREES: 18_000,
+  MAX_MID_CLUMPS: 22_000,
+  ENABLE_TREE_COLLISION: true,
 
   DEFAULT_START_HOUR: 10.5,
   DEFAULT_TIME_SCALE_INDEX: 3, // 60x => full day in 24 real minutes

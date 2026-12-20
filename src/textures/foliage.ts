@@ -14,8 +14,13 @@ export interface FoliageTextureSet {
   conifer: THREE.CanvasTexture;
   broadleaf: THREE.CanvasTexture;
   birch: THREE.CanvasTexture;
+  dwarfPine: THREE.CanvasTexture;
   bush: THREE.CanvasTexture;
+  fern: THREE.CanvasTexture;
   grassTuft: THREE.CanvasTexture;
+  coniferClump: THREE.CanvasTexture;
+  broadleafClump: THREE.CanvasTexture;
+  mixedClump: THREE.CanvasTexture;
   dispose: () => void;
 }
 
@@ -177,24 +182,167 @@ function buildGrassTuftTexture(): THREE.CanvasTexture {
   return downscaleAlphaCut(hi, out, out);
 }
 
+function buildDwarfPineTexture(): THREE.CanvasTexture {
+  const out = 96;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  // Sprawling low krummholz pine cushions
+  for (let i = 0; i < 42; i++) {
+    const r1 = hash1D(i * 23, 1901);
+    const r2 = hash1D(i * 41, 1907);
+    const cx = w * (0.1 + r1 * 0.8);
+    const cy = h * (0.38 + r2 * 0.56);
+    const span = w * (0.09 + r1 * 0.11);
+    const height = h * (0.08 + r2 * 0.1);
+    const shade = hash1D(i * 59, 1913) - (cy > h * 0.72 ? 0.22 : 0.04);
+    ctx.fillStyle = pickFoliageColor(Math.max(0, Math.min(1, shade)));
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - height);
+    ctx.lineTo(cx - span, cy + height * 0.6);
+    ctx.lineTo(cx + span, cy + height * 0.6);
+    ctx.closePath();
+    ctx.fill();
+  }
+  return downscaleAlphaCut(hi, out, out);
+}
+
+function buildFernTexture(): THREE.CanvasTexture {
+  const out = 64;
+  const { canvas: hi, ctx } = makeCanvas(out * 4, out * 4);
+  const w = hi.width;
+  const h = hi.height;
+  for (let i = 0; i < 16; i++) {
+    const r1 = hash1D(i * 29, 1931);
+    const r2 = hash1D(i * 43, 1949);
+    const baseX = w * (0.42 + (r1 - 0.5) * 0.22);
+    const tipX = w * (0.08 + (i / 15) * 0.84);
+    const tipY = h * (0.16 + r2 * 0.34);
+    ctx.fillStyle = r2 > 0.78 ? 'rgb(60,84,36)' : r2 > 0.35 ? 'rgb(48,56,26)' : 'rgb(36,60,36)';
+    ctx.beginPath();
+    ctx.moveTo(baseX - 10, h);
+    ctx.quadraticCurveTo((baseX + tipX) * 0.5, h * 0.45, tipX, tipY);
+    ctx.quadraticCurveTo((baseX + tipX) * 0.5 + 14, h * 0.52, baseX + 10, h);
+    ctx.closePath();
+    ctx.fill();
+  }
+  return downscaleAlphaCut(hi, out, out);
+}
+
+function drawSpruceSilhouette(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  topY: number,
+  botY: number,
+  halfW: number,
+  seed: number,
+  darkBias: number,
+): void {
+  const tiers = 9;
+  for (let t = 0; t < tiers; t++) {
+    const frac = t / (tiers - 1);
+    const y = topY + (botY - topY) * frac;
+    const span = halfW * (0.16 + Math.pow(frac, 0.85) * 0.84);
+    const shade = hash1D(seed + t * 17, 2111) + darkBias - frac * 0.16;
+    ctx.fillStyle = pickFoliageColor(Math.max(0, Math.min(1, shade)));
+    ctx.beginPath();
+    ctx.moveTo(cx, y - (botY - topY) * 0.16);
+    ctx.lineTo(cx - span, y + (botY - topY) * 0.08);
+    ctx.lineTo(cx + span, y + (botY - topY) * 0.08);
+    ctx.closePath();
+    ctx.fill();
+  }
+}
+
+function drawLeafSilhouette(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  seed: number,
+  darkBias: number,
+): void {
+  for (let i = 0; i < 18; i++) {
+    const r1 = hash1D(seed + i * 23, 2203);
+    const r2 = hash1D(seed + i * 41, 2213);
+    const ang = r1 * Math.PI * 2;
+    const dist = Math.sqrt(r2);
+    const x = cx + Math.cos(ang) * rx * dist * 0.72;
+    const y = cy + Math.sin(ang) * ry * dist * 0.72;
+    const shade = hash1D(seed + i * 53, 2221) + darkBias + (y < cy ? 0.12 : -0.18);
+    ctx.fillStyle = pickFoliageColor(Math.max(0, Math.min(1, shade)));
+    ctx.beginPath();
+    ctx.ellipse(x, y, rx * 0.36, ry * 0.34, ang, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function buildClumpTexture(kind: 'conifer' | 'broadleaf' | 'mixed'): THREE.CanvasTexture {
+  const outW = 192;
+  const outH = 128;
+  const { canvas: hi, ctx } = makeCanvas(outW * 2, outH * 2);
+  const w = hi.width;
+  const h = hi.height;
+  const count = 8;
+
+  // Paint back row (darker) then front row (richer/lighter crown tops) for depth
+  for (let pass = 0; pass < 2; pass++) {
+    const darkBias = pass === 0 ? -0.18 : 0.06;
+    const treesInPass = pass === 0 ? 4 : count - 4;
+    for (let i = 0; i < treesInPass; i++) {
+      const idx = pass * 4 + i;
+      const r1 = hash1D(idx * 37, 2309 + (kind === 'conifer' ? 1 : kind === 'broadleaf' ? 7 : 13));
+      const r2 = hash1D(idx * 61, 2333);
+      const cx = w * (0.14 + ((i + 0.25 + r1 * 0.5) / treesInPass) * 0.72);
+      const treeTop = h * (pass === 0 ? 0.06 + r2 * 0.14 : 0.16 + r2 * 0.16);
+      const botY = h * 0.98;
+      const isConifer = kind === 'conifer' || (kind === 'mixed' && idx % 2 === 0);
+
+      if (isConifer) {
+        drawSpruceSilhouette(ctx, cx, treeTop, botY, w * (0.11 + r1 * 0.05), idx * 97, darkBias);
+      } else {
+        const crownY = treeTop + (botY - treeTop) * 0.42;
+        drawLeafSilhouette(ctx, cx, crownY, w * (0.13 + r1 * 0.05), (botY - treeTop) * 0.42, idx * 113, darkBias);
+      }
+    }
+  }
+  return downscaleAlphaCut(hi, outW, outH);
+}
+
 export function createFoliageTextures(): FoliageTextureSet {
   const conifer = buildConiferTexture();
   const broadleaf = buildLeafCrown(128, 1701, false);
   const birch = buildLeafCrown(128, 1801, true);
+  const dwarfPine = buildDwarfPineTexture();
   const bush = buildBushTexture();
+  const fern = buildFernTexture();
   const grassTuft = buildGrassTuftTexture();
+  const coniferClump = buildClumpTexture('conifer');
+  const broadleafClump = buildClumpTexture('broadleaf');
+  const mixedClump = buildClumpTexture('mixed');
   return {
     conifer,
     broadleaf,
     birch,
+    dwarfPine,
     bush,
+    fern,
     grassTuft,
+    coniferClump,
+    broadleafClump,
+    mixedClump,
     dispose: () => {
       conifer.dispose();
       broadleaf.dispose();
       birch.dispose();
+      dwarfPine.dispose();
       bush.dispose();
+      fern.dispose();
       grassTuft.dispose();
+      coniferClump.dispose();
+      broadleafClump.dispose();
+      mixedClump.dispose();
     },
   };
 }

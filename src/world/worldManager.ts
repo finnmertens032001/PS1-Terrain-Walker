@@ -8,7 +8,7 @@
 import * as THREE from 'three';
 import type { AppConfig, DayKeyframeConfig } from '../config';
 import { tileBoundsWorld, tileKey, tileToLatLon, type TileCoord, type WorldOrigin } from '../core/geo';
-import { OverpassClient } from '../data/overpass';
+import { OverpassClient, type OsmTileStatus } from '../data/overpass';
 import type { OsmChunkData, RgbaImage } from '../data/types';
 import type { ChunkManager } from '../terrain/chunkManager';
 import type { HeightSampler } from '../terrain/heightSampler';
@@ -25,6 +25,7 @@ import { BlobShadowSystem, type BlobCaster } from './blobShadows';
 import { BuildingSystem, type BuildingAnchor } from './buildings';
 import { computeCelestialState, type CelestialState } from './celestial';
 import { samplePaletteByElevation } from './dayPalette';
+import type { ForestField } from './forestField';
 import { LampSystem } from './lamps';
 import { BirdFlock } from './life/birds';
 import { MorningMist } from './life/mist';
@@ -33,7 +34,7 @@ import { ChimneySmoke } from './life/smoke';
 import { RoadSystem } from './roads';
 import { SkySystem } from './sky';
 import { GameClock, type ClockState } from './timeOfDay';
-import { VegetationSystem } from './vegetation';
+import { VegetationSystem, type VegetationCounts } from './vegetation';
 import { WaterSystem } from './water';
 import { WeatherSystem, type WeatherState } from './weather';
 
@@ -56,6 +57,8 @@ export interface WorldFrameState {
   weather: WeatherState;
   blobCount: number;
   waterDistM: number;
+  forestCover: number;
+  vegetationCounts: VegetationCounts;
 }
 
 export class WorldManager {
@@ -96,13 +99,13 @@ export class WorldManager {
     this.cfg = cfg;
     this.clock = new GameClock(cfg.DEFAULT_START_HOUR, new Date(), cfg.DEFAULT_TIME_SCALE_INDEX);
     this.weather = new WeatherSystem(cfg.CLOUD_COVERAGE);
-    this.overpass = new OverpassClient(cfg.OVERPASS_PAUSE_MS);
+    this.overpass = new OverpassClient(Math.min(700, cfg.OVERPASS_PAUSE_MS), undefined, 2);
     this.sky = new SkySystem(scene, tex.sky);
     this.water = new WaterSystem(scene, tex.water, sampler);
     this.roads = new RoadSystem(scene, tex.roads, sampler);
     this.buildings = new BuildingSystem(scene, tex.walls, tex.roofs, tex.facades, sampler);
     this.lamps = new LampSystem(scene, tex.props.rustedMetal, tex.sky.lampGlow);
-    this.vegetation = new VegetationSystem(scene, tex.foliage, tex.bark, sampler);
+    this.vegetation = new VegetationSystem(scene, tex.foliage, tex.bark, sampler, cfg);
     this.blobShadows = new BlobShadowSystem(scene, cfg.MAX_BLOB_SHADOWS);
     this.birds = new BirdFlock(scene, cfg.MAX_BIRDS);
     this.particles = new AmbientParticles(scene, cfg.MAX_PARTICLES);
@@ -163,14 +166,52 @@ export class WorldManager {
     this.vegetation.clear();
   }
 
-  onChunkReady(key: string, tile: TileCoord, satRaw: RgbaImage): void {
+  onOsmStatusChange(cb: (key: string, status: OsmTileStatus) => void): void {
+    this.overpass.onStatusChange(cb);
+  }
+
+  getOsmStatus(key: string): OsmTileStatus | undefined {
+    return this.overpass.getStatus(key);
+  }
+
+  applyOsmVisibilityFlags(): void {
     const origin = this.chunkManager.getOrigin();
     if (!origin) return;
-    this.vegetation.populateChunk(key, tile, origin, satRaw, this.chunkManager.getBaseElevation(), this.cfg.TREE_LINE_M);
+    for (const [key, osm] of this.osmCache.entries()) {
+      const cd = this.chunkManager.getChunkData(key);
+      if (!cd) continue;
+      const { lampAnchors } = this.roads.setChunkData(key, osm, origin, this.cfg.ENABLE_OSM_ROADS_3D);
+      if (this.cfg.ENABLE_OSM_ROADS_3D) this.lamps.setChunkLamps(key, lampAnchors);
+      else this.lamps.removeChunk(key);
+
+      if (this.cfg.ENABLE_OSM_BUILDINGS_3D) this.buildings.setChunkData(key, osm, origin);
+      else this.buildings.removeChunk(key);
+    }
+    this.chunkManager.refreshForestFields();
+  }
+
+  applyForestConfig(): void {
+    this.vegetation.applyConfig(this.cfg);
+    this.chunkManager.refreshForestFields();
+  }
+
+  onChunkReady(
+    key: string,
+    tile: TileCoord,
+    activeImage: RgbaImage,
+    mask: Uint8Array | null = null,
+    forestField?: ForestField,
+  ): void {
+    const origin = this.chunkManager.getOrigin();
+    if (!origin) return;
+    if (forestField) {
+      const b = tileBoundsWorld(tile, origin);
+      this.vegetation.setChunkField(key, b.minX, b.minZ, b.sizeM, forestField);
+    }
 
     const cached = this.osmCache.get(key);
     if (cached) {
-      this.applyOsmToChunk(key, tile, origin, cached, satRaw);
+      this.applyOsmToChunk(key, tile, origin, cached);
       return;
     }
 
@@ -185,36 +226,52 @@ export class WorldManager {
       .then((osm) => {
         if (ver !== this.originVersion) return;
         this.osmCache.set(key, osm);
-        this.applyOsmToChunk(key, tile, origin, osm, satRaw);
+        this.applyOsmToChunk(key, tile, origin, osm);
       })
-      .catch(() => {
-        // Non-fatal: terrain & vegetation continue cleanly without OSM
+      .catch((err) => {
+        console.warn(`[WorldManager] OSM fetch exhausted for ${key}:`, err);
       });
+  }
+
+  onChunkTextureUpdated(
+    key: string,
+    tile: TileCoord,
+    _activeImage: RgbaImage,
+    _mask: Uint8Array | null = null,
+    forestField?: ForestField,
+  ): void {
+    const origin = this.chunkManager.getOrigin();
+    if (!origin || !forestField) return;
+    const b = tileBoundsWorld(tile, origin);
+    this.vegetation.setChunkField(key, b.minX, b.minZ, b.sizeM, forestField);
   }
 
   private applyOsmToChunk(
     key: string,
-    tile: TileCoord,
+    _tile: TileCoord,
     origin: WorldOrigin,
     osm: OsmChunkData,
-    satRaw: RgbaImage,
   ): void {
     const segs = extractRiverSegments(osm, origin);
     this.riverSegs.set(key, segs);
     if (this.cfg.ENABLE_RIVER_CARVING && segs.length > 0) this.chunkManager.rebuildChunkAndNeighbors(key);
 
     this.water.setChunkData(key, osm, origin);
-    const { lampAnchors } = this.roads.setChunkData(key, osm, origin);
-    this.buildings.setChunkData(key, osm, origin);
-    this.lamps.setChunkLamps(key, lampAnchors);
+    const { lampAnchors } = this.roads.setChunkData(key, osm, origin, this.cfg.ENABLE_OSM_ROADS_3D);
+    if (this.cfg.ENABLE_OSM_ROADS_3D) this.lamps.setChunkLamps(key, lampAnchors);
+    else this.lamps.removeChunk(key);
 
-    this.vegetation.setExclusionsFromOsm(key, osm, origin);
-    this.vegetation.populateChunk(key, tile, origin, satRaw, this.chunkManager.getBaseElevation(), this.cfg.TREE_LINE_M);
+    if (this.cfg.ENABLE_OSM_BUILDINGS_3D) this.buildings.setChunkData(key, osm, origin);
+    else this.buildings.removeChunk(key);
+
+    // Re-run naturalize & recompute forest field with OSM vectors
+    this.chunkManager.applyOsmData(key, osm);
   }
 
   updateFrame(
     dt: number,
     elapsed: number,
+    camera: THREE.Camera,
     cameraPos: THREE.Vector3,
     origin: WorldOrigin,
     isTerrain: boolean,
@@ -227,7 +284,7 @@ export class WorldManager {
 
     this.sky.update(dt, elapsed, cameraPos, pal, cel, weather, this.cfg);
     this.water.update(dt, elapsed, pal, cel, weather);
-    this.vegetation.update(elapsed, weather);
+    this.vegetation.update(elapsed, weather, camera, cameraPos, isTerrain);
     this.vegetation.setCastShadows(this.cfg.SHADOW_MODE === 'REAL');
     this.buildings.setNightFactor(cel.lampFactor);
     this.lamps.setNightFactor(cel.lampFactor);
@@ -271,17 +328,29 @@ export class WorldManager {
     if (isTerrain && lifeOn) {
       this.water.collectSamplePoints(this.waterScratch, 64);
       this.mist.update(elapsed, this.cfg.ENABLE_MORNING_MIST, cel.sunElevationDeg, clock.hour, pal.fog, this.waterScratch, weather);
-      if (this.bldScratch.length === 0) {
+      if (this.cfg.ENABLE_OSM_BUILDINGS_3D && this.bldScratch.length === 0) {
         this.buildings.collectNearbyAnchors(cameraPos.x, cameraPos.z, 280, 12, this.bldScratch);
       }
-      this.smoke.update(elapsed, this.cfg.ENABLE_CHIMNEY_SMOKE, clock.hour, clock.date.getMonth(), this.bldScratch, weather);
+      this.smoke.update(
+        elapsed,
+        this.cfg.ENABLE_CHIMNEY_SMOKE && this.cfg.ENABLE_OSM_BUILDINGS_3D,
+        clock.hour,
+        clock.date.getMonth(),
+        this.bldScratch,
+        weather,
+      );
     } else {
       this.mist.update(elapsed, false, 90, 12, pal.fog, [], weather);
       this.smoke.update(elapsed, false, 12, 6, [], weather);
     }
 
     const waterDistM = isTerrain ? this.water.getNearbyWaterDistance(cameraPos.x, cameraPos.z) : Infinity;
-    return { clock, celestial: cel, palette: pal, weather, blobCount, waterDistM };
+    const fSample = isTerrain && this.cfg.ENABLE_DENSE_FOREST
+      ? this.vegetation.sampleForestAt(cameraPos.x, cameraPos.z)
+      : null;
+    const forestCover = fSample ? fSample.density : 0;
+    const vegetationCounts = this.vegetation.getCounts();
+    return { clock, celestial: cel, palette: pal, weather, blobCount, waterDistM, forestCover, vegetationCounts };
   }
 
   getLampAnchors(): ReadonlyArray<THREE.Vector3> {

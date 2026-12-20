@@ -41,11 +41,42 @@ export interface BuildingFeature {
   polygon: Array<{ lat: number; lon: number }>;
 }
 
+export interface ArtificialAreaFeature {
+  id: number;
+  kind: string;
+  polygon: Array<{ lat: number; lon: number }>;
+  innerPolygons?: Array<Array<{ lat: number; lon: number }>>;
+}
+
+export interface AgriculturalAreaFeature {
+  id: number;
+  kind: string;
+  polygon: Array<{ lat: number; lon: number }>;
+  innerPolygons?: Array<Array<{ lat: number; lon: number }>>;
+}
+
+export interface RailwayFeature {
+  id: number;
+  kind: string;
+  points: Array<{ lat: number; lon: number }>;
+}
+
+export interface WoodlandFeature {
+  id: number;
+  kind: 'forest' | 'wood' | 'scrub';
+  polygon: Array<{ lat: number; lon: number }>;
+  innerPolygons?: Array<Array<{ lat: number; lon: number }>>;
+}
+
 export interface OsmChunkData {
   key: TileKey;
   roads: RoadFeature[];
   water: WaterFeature[];
   buildings: BuildingFeature[];
+  areas?: ArtificialAreaFeature[];
+  agricultural?: AgriculturalAreaFeature[];
+  railways?: RailwayFeature[];
+  woodland?: WoodlandFeature[];
 }
 
 /** Injectable image decoder so Node unit tests can bypass DOM/Canvas APIs. */

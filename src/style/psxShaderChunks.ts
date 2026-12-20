@@ -17,6 +17,10 @@ export interface PsxSharedUniforms {
   uCloudShadowScale: THREE.IUniform<number>;
   uCloudCoverage: THREE.IUniform<number>;
   uCloudShadowsOn: THREE.IUniform<number>;
+  uCameraPos: THREE.IUniform<THREE.Vector3>;
+  uTreeLineM: THREE.IUniform<number>;
+  uBaseElevation: THREE.IUniform<number>;
+  uForestMidRadiusM: THREE.IUniform<number>;
 }
 
 export function createPsxSharedUniforms(
@@ -40,6 +44,10 @@ export function createPsxSharedUniforms(
     uCloudShadowScale: { value: 0.00024 },
     uCloudCoverage: { value: 0.4 },
     uCloudShadowsOn: { value: 0.0 },
+    uCameraPos: { value: new THREE.Vector3(0, 0, 0) },
+    uTreeLineM: { value: 1800 },
+    uBaseElevation: { value: 0 },
+    uForestMidRadiusM: { value: 700 },
   };
 }
 

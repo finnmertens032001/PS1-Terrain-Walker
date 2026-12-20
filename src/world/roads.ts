@@ -1,6 +1,7 @@
 /**
- * OSM road ribbons draped exactly on terrain via heightAt, merged per chunk by
- * road class (asphalt vs dirt track) to stay well within the 150 draw-call budget.
+ * OSM road ribbons draped on terrain via heightAt, merged per chunk by road class.
+ * When paved 3D roads are disabled (nature-only mode), only dirt tracks/paths render
+ * as faint, overgrown dirt trails with zero asphalt or markings.
  */
 
 import * as THREE from 'three';
@@ -13,7 +14,10 @@ function isDirtClass(kind: string): boolean {
   return kind === 'track' || kind === 'path' || kind === 'footway' || kind === 'bridleway' || kind === 'cycleway';
 }
 
-function roadHalfWidth(kind: string): number {
+function roadHalfWidth(kind: string, faintTrail: boolean): number {
+  if (faintTrail) {
+    return kind === 'track' ? 1.25 : 0.85;
+  }
   switch (kind) {
     case 'motorway':
     case 'trunk':
@@ -37,6 +41,7 @@ export class RoadSystem {
   private readonly chunkGroups = new Map<string, THREE.Group>();
   private readonly asphaltMat: THREE.MeshLambertMaterial;
   private readonly dirtMat: THREE.MeshLambertMaterial;
+  private readonly faintTrailMat: THREE.MeshLambertMaterial;
   private readonly sampler: HeightSampler;
 
   constructor(scene: THREE.Scene, tex: RoadTextureSet, sampler: HeightSampler) {
@@ -57,6 +62,17 @@ export class RoadSystem {
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -3,
     });
+    this.faintTrailMat = new THREE.MeshLambertMaterial({
+      map: tex.dirtTrack,
+      color: 0x9aa07a,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -2,
+    });
     this.group.name = 'osm-roads';
     scene.add(this.group);
   }
@@ -65,7 +81,12 @@ export class RoadSystem {
     this.group.visible = v;
   }
 
-  setChunkData(key: string, osm: OsmChunkData, origin: WorldOrigin): { lampAnchors: THREE.Vector3[] } {
+  setChunkData(
+    key: string,
+    osm: OsmChunkData,
+    origin: WorldOrigin,
+    includePaved = false,
+  ): { lampAnchors: THREE.Vector3[] } {
     this.removeChunk(key);
     const lampAnchors: THREE.Vector3[] = [];
     if (osm.roads.length === 0) return { lampAnchors };
@@ -77,7 +98,9 @@ export class RoadSystem {
 
     const addRoad = (road: RoadFeature) => {
       const dirt = isDirtClass(road.kind);
-      const halfW = roadHalfWidth(road.kind);
+      if (!includePaved && !dirt) return; // Nature mode: skip paved asphalt roads & lamps
+
+      const halfW = roadHalfWidth(road.kind, !includePaved && dirt);
       const pos = dirt ? dPos : aPos;
       const uv = dirt ? dUv : aUv;
       let dist = 0;
@@ -94,8 +117,9 @@ export class RoadSystem {
         if (len < 0.5) continue;
         const nx = (-dz / len) * halfW;
         const nz = (dx / len) * halfW;
-        const y0 = h0 + 0.35;
-        const y1 = h1 + 0.35;
+        const lift = includePaved ? 0.35 : 0.14;
+        const y0 = h0 + lift;
+        const y1 = h1 + lift;
         const v0 = dist * 0.08;
         dist += len;
         const v1 = dist * 0.08;
@@ -110,8 +134,7 @@ export class RoadSystem {
         );
         uv.push(0, v0, 1, v0, 0, v1, 0, v1, 1, v0, 1, v1);
 
-        // Sparse street lamp anchor placement along paved roads
-        if (!dirt && lampAnchors.length < 40 && i % 4 === 0) {
+        if (includePaved && !dirt && lampAnchors.length < 40 && i % 4 === 0) {
           lampAnchors.push(new THREE.Vector3(p0.x + nx * 1.35, h0, p0.z + nz * 1.35));
         }
       }
@@ -132,7 +155,7 @@ export class RoadSystem {
       g.setAttribute('position', new THREE.Float32BufferAttribute(dPos, 3));
       g.setAttribute('uv', new THREE.Float32BufferAttribute(dUv, 2));
       g.computeVertexNormals();
-      cg.add(new THREE.Mesh(g, this.dirtMat));
+      cg.add(new THREE.Mesh(g, includePaved ? this.dirtMat : this.faintTrailMat));
     }
     if (cg.children.length > 0) {
       this.group.add(cg);
@@ -159,6 +182,7 @@ export class RoadSystem {
     this.clear();
     this.asphaltMat.dispose();
     this.dirtMat.dispose();
+    this.faintTrailMat.dispose();
     this.group.parent?.remove(this.group);
   }
 }

@@ -13,6 +13,8 @@ export interface TuningState {
 
 export interface TuningCallbacks {
   onChange: () => void;
+  onNaturalizeChange?: () => void;
+  onForestChange?: () => void;
   onTimeJump: (hour: number) => void;
   onCloudCoverage: (cov: number) => void;
   getTimeHour: () => number;
@@ -110,6 +112,100 @@ export class TuningPanel {
     this.timeVal = timeRow.val;
     list.appendChild(timeRow.el);
 
+    // Farmland naturalization controls
+    const natDivider = document.createElement('div');
+    natDivider.className = 'mt-1 border-t border-[#3f392d] pt-1.5 text-[9px] uppercase tracking-wider text-[#9e9580]';
+    natDivider.textContent = 'Naturalize';
+    list.appendChild(natDivider);
+
+    const farmToggleRow = document.createElement('label');
+    farmToggleRow.className = 'flex cursor-pointer items-center justify-between gap-2';
+    const farmName = document.createElement('span');
+    farmName.className = 'text-[#b8b09c]';
+    farmName.textContent = 'Remove Farmland';
+    const farmCheck = document.createElement('input');
+    farmCheck.type = 'checkbox';
+    farmCheck.checked = cfg.ENABLE_NATURALIZE_FARMLAND;
+    farmCheck.setAttribute('aria-label', 'Toggle farmland naturalization');
+    farmCheck.className = 'accent-[#d8a760] cursor-pointer';
+    farmCheck.addEventListener('change', () => {
+      cfg.ENABLE_NATURALIZE_FARMLAND = farmCheck.checked;
+      cb.onNaturalizeChange?.();
+    });
+    farmToggleRow.append(farmName, farmCheck);
+    list.appendChild(farmToggleRow);
+
+    list.appendChild(
+      this.makeSlider('Agri Str', 0, 1, 0.05, cfg.NATURALIZE_FARMLAND_STRENGTH, (v) => {
+        cfg.NATURALIZE_FARMLAND_STRENGTH = v;
+        cb.onNaturalizeChange?.();
+      }, (v) => `${Math.round(v * 100)}%`),
+    );
+
+    // Dense 3-band forest controls
+    const forestDivider = document.createElement('div');
+    forestDivider.className = 'mt-1 border-t border-[#3f392d] pt-1.5 text-[9px] uppercase tracking-wider text-[#9e9580]';
+    forestDivider.textContent = 'Dense Forest';
+    list.appendChild(forestDivider);
+
+    const makeToggle = (label: string, checked: boolean, ariaLabel: string, onChange: (v: boolean) => void) => {
+      const row = document.createElement('label');
+      row.className = 'flex cursor-pointer items-center justify-between gap-2';
+      const span = document.createElement('span');
+      span.className = 'text-[#b8b09c]';
+      span.textContent = label;
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = checked;
+      input.setAttribute('aria-label', ariaLabel);
+      input.className = 'accent-[#d8a760] cursor-pointer';
+      input.addEventListener('change', () => onChange(input.checked));
+      row.append(span, input);
+      return row;
+    };
+
+    list.appendChild(
+      makeToggle('Dense Forest', cfg.ENABLE_DENSE_FOREST, 'Toggle dense 3-band forest', (v) => {
+        cfg.ENABLE_DENSE_FOREST = v;
+        cb.onForestChange?.();
+      }),
+    );
+    list.appendChild(
+      makeToggle('Tree Collide', cfg.ENABLE_TREE_COLLISION, 'Toggle tree trunk collision', (v) => {
+        cfg.ENABLE_TREE_COLLISION = v;
+      }),
+    );
+    list.appendChild(
+      this.makeSlider('Density', 0.2, 1.8, 0.05, cfg.FOREST_DENSITY_SCALE, (v) => {
+        cfg.FOREST_DENSITY_SCALE = v;
+        cb.onForestChange?.();
+      }, (v) => `${v.toFixed(2)}x`),
+    );
+    list.appendChild(
+      this.makeSlider('Near R', 60, 220, 10, cfg.FOREST_NEAR_RADIUS_M, (v) => {
+        cfg.FOREST_NEAR_RADIUS_M = v;
+        cb.onForestChange?.();
+      }, (v) => `${Math.round(v)}m`),
+    );
+    list.appendChild(
+      this.makeSlider('Mid R', 250, 900, 25, cfg.FOREST_MID_RADIUS_M, (v) => {
+        cfg.FOREST_MID_RADIUS_M = v;
+        cb.onForestChange?.();
+      }, (v) => `${Math.round(v)}m`),
+    );
+    list.appendChild(
+      this.makeSlider('Near Cap', 2000, 25000, 1000, cfg.MAX_NEAR_TREES, (v) => {
+        cfg.MAX_NEAR_TREES = v;
+        cb.onForestChange?.();
+      }, (v) => `${(v / 1000).toFixed(0)}k`),
+    );
+    list.appendChild(
+      this.makeSlider('Mid Cap', 2000, 30000, 1000, cfg.MAX_MID_CLUMPS, (v) => {
+        cfg.MAX_MID_CLUMPS = v;
+        cb.onForestChange?.();
+      }, (v) => `${(v / 1000).toFixed(0)}k`),
+    );
+
     this.root.appendChild(list);
 
     const footer = document.createElement('div');
@@ -188,6 +284,16 @@ export class TuningPanel {
       CLOUD_COVERAGE: Number(this.cb.getCloudCoverage().toFixed(3)),
       SHADOW_MODE: this.cfg.SHADOW_MODE,
       SHADOW_MAP_SIZE: this.cfg.SHADOW_MAP_SIZE,
+      ENABLE_NATURALIZE: this.cfg.ENABLE_NATURALIZE,
+      ENABLE_NATURALIZE_FARMLAND: this.cfg.ENABLE_NATURALIZE_FARMLAND,
+      NATURALIZE_FARMLAND_STRENGTH: Number(this.cfg.NATURALIZE_FARMLAND_STRENGTH.toFixed(2)),
+      ENABLE_DENSE_FOREST: this.cfg.ENABLE_DENSE_FOREST,
+      FOREST_DENSITY_SCALE: Number(this.cfg.FOREST_DENSITY_SCALE.toFixed(2)),
+      FOREST_NEAR_RADIUS_M: Math.round(this.cfg.FOREST_NEAR_RADIUS_M),
+      FOREST_MID_RADIUS_M: Math.round(this.cfg.FOREST_MID_RADIUS_M),
+      MAX_NEAR_TREES: this.cfg.MAX_NEAR_TREES,
+      MAX_MID_CLUMPS: this.cfg.MAX_MID_CLUMPS,
+      ENABLE_TREE_COLLISION: this.cfg.ENABLE_TREE_COLLISION,
       ambientScale: Number(this.state.ambientScale.toFixed(3)),
       sunScale: Number(this.state.sunScale.toFixed(3)),
       timeHour: Number(this.cb.getTimeHour().toFixed(2)),

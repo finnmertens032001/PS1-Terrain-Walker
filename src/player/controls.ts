@@ -24,7 +24,8 @@ export type HotkeyName =
   | 'timeUp'
   | 'pause'
   | 'tuning'
-  | 'mute';
+  | 'mute'
+  | 'naturalize';
 
 export class PlayerControls {
   private readonly domElement: HTMLElement;
@@ -123,6 +124,9 @@ export class PlayerControls {
           break;
         case 'KeyH':
           if (!e.repeat) this.emit('hud');
+          break;
+        case 'KeyG':
+          if (!e.repeat) this.emit('naturalize');
           break;
       }
     };

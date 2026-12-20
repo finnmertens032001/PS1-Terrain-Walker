@@ -7,6 +7,7 @@ import './index.css';
 import { AmbienceAudio, type FootstepSurface } from './audio/ambience';
 import { CONFIG, type ShadowMode } from './config';
 import { createWorldOrigin, latLonToWorld, parseCoordinates, worldToLatLon } from './core/geo';
+import { clamp } from './core/math';
 import { QualityGuard } from './core/quality';
 import { PostProcessPass } from './style/postProcess';
 import { createPsxSharedUniforms } from './style/psxShaderChunks';
@@ -18,7 +19,7 @@ import { LightPool } from './world/lightPool';
 import { createTestScene } from './world/testScene';
 import { WorldManager } from './world/worldManager';
 import { PlayerControls } from './player/controls';
-import { stepPlayer, type PlayerState } from './player/collision';
+import { stepPlayer, type ForestCollisionEnv, type PlayerState } from './player/collision';
 import { HudOverlay } from './ui/hud';
 import { TileDebugOverlay } from './ui/debugTiles';
 import { TuningPanel, type TuningState } from './ui/tuningPanel';
@@ -62,10 +63,21 @@ const sharedUniforms = createPsxSharedUniforms(
 const tex = createTexturePack();
 
 const sampler = new HeightSampler();
-const chunkManager = new ChunkManager(scene, sampler, tex.ground.grimeOverlay, tex.cliff, sharedUniforms, CONFIG);
+const chunkManager = new ChunkManager(
+  scene,
+  sampler,
+  tex.ground.grimeOverlay,
+  tex.cliff,
+  tex.ground.forestCanopy,
+  tex.ground.forestFloor,
+  sharedUniforms,
+  CONFIG,
+);
 const world = new WorldManager(scene, chunkManager, sampler, tex, CONFIG);
 sharedUniforms.uCloudShadowTex.value = world.sky.getCloudShadowTex();
 sharedUniforms.uCloudShadowScale.value = world.sky.getCloudShadowScale();
+sharedUniforms.uTreeLineM.value = CONFIG.TREE_LINE_M;
+sharedUniforms.uForestMidRadiusM.value = CONFIG.FOREST_MID_RADIUS_M;
 world.sky.setCloudDetailLevel(CONFIG.CLOUD_DETAIL_LEVEL);
 
 const lightPool = new LightPool(scene, renderer, sun, CONFIG.MAX_POINT_LIGHTS);
@@ -128,6 +140,7 @@ const hud = new HudOverlay(hudRoot, {
     CONFIG.CLOUD_DETAIL_LEVEL = 2;
     CONFIG.SHADOW_MODE = 'BLOB';
     world.sky.setCloudDetailLevel(2);
+    world.vegetation.setQualityScale(1.0, 1.0);
     lightPool.configureShadows(CONFIG, isSoftwareGl);
     lowRes.resize(CONFIG.INTERNAL_W, CONFIG.INTERNAL_H);
     sharedUniforms.uResolution.value.set(CONFIG.INTERNAL_W, CONFIG.INTERNAL_H);
@@ -146,19 +159,47 @@ const hud = new HudOverlay(hudRoot, {
   },
   onAudioToggle: () => toggleAudio(),
   onAudioVolume: (v) => { CONFIG.AUDIO_VOLUME = v; audio.setVolume(v); },
+  onToggleNaturalize: () => toggleNaturalize(),
+  onToggleRoads3d: () => {
+    CONFIG.ENABLE_OSM_ROADS_3D = !CONFIG.ENABLE_OSM_ROADS_3D;
+    hud.setRoads3dLabel(CONFIG.ENABLE_OSM_ROADS_3D);
+    world.applyOsmVisibilityFlags();
+  },
+  onToggleBuildings3d: () => {
+    CONFIG.ENABLE_OSM_BUILDINGS_3D = !CONFIG.ENABLE_OSM_BUILDINGS_3D;
+    hud.setBuildings3dLabel(CONFIG.ENABLE_OSM_BUILDINGS_3D);
+    world.applyOsmVisibilityFlags();
+  },
 });
 
 const tuning = new TuningPanel(hudRoot, CONFIG, tuningState, {
   onChange: () => post.updateConfig(CONFIG),
+  onNaturalizeChange: () => chunkManager.refreshNaturalize(),
+  onForestChange: () => {
+    sharedUniforms.uForestMidRadiusM.value = CONFIG.FOREST_MID_RADIUS_M;
+    world.applyForestConfig();
+  },
   onTimeJump: (h) => world.clock.setTime(h),
   onCloudCoverage: (cov) => world.weather.setCoverageOverride(cov),
   getTimeHour: () => world.clock.getState().hour,
   getCloudCoverage: () => world.weather.getState().cloudCoverage,
 });
 
+world.onOsmStatusChange((key, status) => tileDebug.setOsmStatus(key, status));
+
 chunkManager.onChunkReady((info) => {
-  tileDebug.showTile(info.key, info.dem, info.raw, info.styled);
-  world.onChunkReady(info.key, info.tile, info.raw);
+  tileDebug.showTile(
+    info.key, info.dem, info.raw, info.styled, info.mask, info.activeImage, info.stats,
+    world.getOsmStatus(info.key), info.forestField,
+  );
+  world.onChunkReady(info.key, info.tile, info.activeImage, info.mask, info.forestField);
+});
+chunkManager.onChunkTextureUpdated((info) => {
+  tileDebug.showTile(
+    info.key, info.dem, info.raw, info.styled, info.mask, info.activeImage, info.stats,
+    world.getOsmStatus(info.key), info.forestField,
+  );
+  world.onChunkTextureUpdated(info.key, info.tile, info.activeImage, info.mask, info.forestField);
 });
 
 function setMode(next: 'terrain' | 'diorama'): void {
@@ -226,6 +267,12 @@ function toggleAudio(): void {
   hud.setAudioLabel(CONFIG.ENABLE_AUDIO);
 }
 
+function toggleNaturalize(): void {
+  CONFIG.ENABLE_NATURALIZE = !CONFIG.ENABLE_NATURALIZE;
+  hud.setNaturalizeLabel(CONFIG.ENABLE_NATURALIZE);
+  chunkManager.refreshNaturalize();
+}
+
 controls.onToggle('snap', toggleSnapAffine);
 controls.onToggle('fps', () => { fpsVisible = !fpsVisible; hud.setPerfVisible(fpsVisible); });
 controls.onToggle('pause', () => world.clock.togglePause());
@@ -233,6 +280,7 @@ controls.onToggle('timeDown', () => world.clock.stepScale(-1));
 controls.onToggle('timeUp', () => world.clock.stepScale(1));
 controls.onToggle('tuning', () => tuning.toggle());
 controls.onToggle('mute', toggleAudio);
+controls.onToggle('naturalize', toggleNaturalize);
 controls.onToggle('debug', () => hud.setDebugActive(tileDebug.toggle()));
 controls.onToggle('mode', () => setMode(mode === 'terrain' ? 'diorama' : 'terrain'));
 controls.onToggle('hud', () => hud.toggleCollapsed());
@@ -249,6 +297,9 @@ hud.setCoordInputValue(`${CONFIG.DEFAULT_LAT.toFixed(6)}, ${CONFIG.DEFAULT_LON.t
 hud.setSnapLabel(CONFIG.ENABLE_VERTEX_SNAP);
 hud.setShadowModeLabel(CONFIG.SHADOW_MODE);
 hud.setCarveLabel(CONFIG.ENABLE_RIVER_CARVING);
+hud.setNaturalizeLabel(CONFIG.ENABLE_NATURALIZE);
+hud.setRoads3dLabel(CONFIG.ENABLE_OSM_ROADS_3D);
+hud.setBuildings3dLabel(CONFIG.ENABLE_OSM_BUILDINGS_3D);
 hud.setBobLabel(CONFIG.ENABLE_HEAD_BOB);
 hud.setAudioLabel(CONFIG.ENABLE_AUDIO);
 hud.setAutoQualityLabel(CONFIG.ENABLE_AUTO_QUALITY);
@@ -278,6 +329,12 @@ function afterDraw(cb: () => void): void {
   rafId = window.setTimeout(poll, 5);
 }
 
+const _forestFogTint = new THREE.Color(0x1f2d21);
+const _forestEnv: ForestCollisionEnv = {
+  collectTrunks: (px, pz, rad, out) => world.vegetation.collectNearbyTrunks(px, pz, rad, out),
+  shrubDensityAt: (px, pz) => world.vegetation.sampleForestAt(px, pz)?.shrubDensity ?? 0,
+};
+
 function tick(): void {
   if (disposed) return;
   const now = performance.now();
@@ -287,7 +344,7 @@ function tick(): void {
   smoothedFps = smoothedFps * 0.9 + (1 / dt) * 0.1;
 
   if (mode === 'terrain') {
-    stepPlayer(player, controls, sampler, CONFIG, dt);
+    stepPlayer(player, controls, sampler, CONFIG, dt, undefined, _forestEnv);
     chunkManager.update(player.x, player.z);
     hud.setWaiting(player.waitingForTerrain);
   } else {
@@ -300,18 +357,35 @@ function tick(): void {
   camera.rotation.y = controls.yaw;
   camera.rotation.x = controls.pitch;
 
-  const wf = world.updateFrame(dt, elapsed, _playerVec, origin, mode === 'terrain');
+  sharedUniforms.uCameraPos.value.copy(_playerVec);
+  sharedUniforms.uTreeLineM.value = CONFIG.TREE_LINE_M;
+  sharedUniforms.uBaseElevation.value = chunkManager.getBaseElevation();
+  sharedUniforms.uForestMidRadiusM.value = CONFIG.FOREST_MID_RADIUS_M;
+
+  const wf = world.updateFrame(dt, elapsed, camera, _playerVec, origin, mode === 'terrain');
   const pal = wf.palette;
   const fogScale = Math.max(0.25, CONFIG.FOG_DENSITY);
-  fog.color.setHex(pal.fog);
-  fog.near = (mode === 'terrain' ? CONFIG.FOG_START_M : 14) / fogScale;
-  fog.far = (mode === 'terrain' ? CONFIG.FOG_END_M : 68) / fogScale;
-  (scene.background as THREE.Color).setHex(pal.fog);
+
+  // Deep forest interior atmosphere: dim light & closer cozy forest haze under thick canopy
+  const groundAtPlayer = mode === 'terrain' ? sampler.heightAt(player.x, player.z) : null;
+  const canopyHeightFade =
+    groundAtPlayer !== null ? clamp(1 - (player.y - groundAtPlayer - 10) / 22, 0, 1) : 0;
+  const canopyDim =
+    mode === 'terrain' && CONFIG.ENABLE_DENSE_FOREST
+      ? clamp((wf.forestCover - 0.30) / 0.60, 0, 1) * canopyHeightFade
+      : 0;
+
+  fog.color.setHex(pal.fog).lerp(_forestFogTint, canopyDim * 0.42 * (1 - wf.celestial.nightFactor * 0.6));
+  const baseFogNear = (mode === 'terrain' ? CONFIG.FOG_START_M : 14) / fogScale;
+  const baseFogFar = (mode === 'terrain' ? CONFIG.FOG_END_M : 68) / fogScale;
+  fog.near = baseFogNear * (1 - canopyDim * 0.72);
+  fog.far = baseFogFar * (1 - canopyDim * 0.48);
+  (scene.background as THREE.Color).copy(fog.color);
   hemi.color.setHex(pal.ambientSky);
   hemi.groundColor.setHex(pal.ambientGround);
-  hemi.intensity = pal.ambientIntensity * tuningState.ambientScale;
+  hemi.intensity = pal.ambientIntensity * tuningState.ambientScale * (1 - canopyDim * 0.24);
   sun.color.setHex(pal.lightColor);
-  sun.intensity = pal.lightIntensity * tuningState.sunScale;
+  sun.intensity = pal.lightIntensity * tuningState.sunScale * (1 - canopyDim * 0.38);
 
   sharedUniforms.uCloudShadowOffset.value.copy(world.sky.getCloudShadowOffset());
   sharedUniforms.uCloudCoverage.value = wf.weather.cloudCoverage;
@@ -338,6 +412,7 @@ function tick(): void {
     CONFIG.SHADOW_MODE = qChanged.shadowMode;
     CONFIG.DRAW_RADIUS_CHUNKS = qChanged.drawRadius;
     world.sky.setCloudDetailLevel(qChanged.cloudDetailLevel);
+    world.vegetation.setQualityScale(qChanged.forestDensityScale, qChanged.forestRadiusScale);
     lightPool.configureShadows(CONFIG, isSoftwareGl);
     hud.setShadowModeLabel(CONFIG.SHADOW_MODE);
     const nw = Math.round(CONFIG.INTERNAL_W * qChanged.resScale);
@@ -361,7 +436,13 @@ function tick(): void {
   if (hudAccum >= 0.25) {
     hudAccum = 0;
     const over = sceneTris > CONFIG.MAX_TRIANGLES_BUDGET || sceneCalls > CONFIG.MAX_DRAW_CALLS_BUDGET;
-    hud.setPerf(smoothedFps, sceneTris, sceneCalls, `${lowRes.width}x${lowRes.height}`, lightPool.getShadowInfo(wf.blobCount, wf.celestial.nightFactor), over);
+    const vc = wf.vegetationCounts;
+    const fmtK = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+    const forestTag = mode === 'terrain' ? `tr:${fmtK(vc.nearTrees)}/${fmtK(vc.midClumps)}` : undefined;
+    hud.setPerf(
+      smoothedFps, sceneTris, sceneCalls, `${lowRes.width}x${lowRes.height}`,
+      lightPool.getShadowInfo(wf.blobCount, wf.celestial.nightFactor), over, forestTag,
+    );
     hud.setClockState(wf.clock);
     tuning.syncReadouts();
     if (mode === 'terrain') {

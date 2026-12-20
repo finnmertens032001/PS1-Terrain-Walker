@@ -117,16 +117,19 @@ export function sampleDemContinuous(
   return lerp(lerp(h00, h10, tx), lerp(h01, h11, tx), ty);
 }
 
-/** Deterministic procedural fallback hill/ridge tile when network is offline or blocked. */
-export function createFallbackDemTile(tile: TileCoord, size = 64): DemTile {
+/**
+ * Deterministic placeholder DEM used only when elevation tiles cannot be fetched.
+ * Flat at `baseElevationM` (the known local ground level) with a few metres of gentle undulation,
+ * so a failed tile never becomes a floating mountain next to real terrain.
+ */
+export function createFallbackDemTile(tile: TileCoord, size = 64, baseElevationM = 0): DemTile {
   const heights = new Float32Array(size * size);
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const wx = tile.x + (x + 0.5) / size;
       const wy = tile.y + (y + 0.5) / size;
-      const ridge = fbm2D(wx * 2.1, wy * 2.1, 4, 4242);
-      const detail = fbm2D(wx * 6.5, wy * 6.5, 3, 9191) * 0.25;
-      heights[y * size + x] = 680 + (ridge * 420 + detail * 180);
+      const undulation = fbm2D(wx * 6.5, wy * 6.5, 3, 9191) - 0.5;
+      heights[y * size + x] = baseElevationM + undulation * 6;
     }
   }
   return {

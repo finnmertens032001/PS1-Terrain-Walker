@@ -7,9 +7,20 @@
  */
 
 import type { AppConfig } from '../config';
-import { clamp, degToRad } from '../core/math';
+import { clamp, degToRad, lerp } from '../core/math';
 import type { HeightSampler } from '../terrain/heightSampler';
 import type { PlayerControls } from './controls';
+
+export interface TrunkCircle {
+  x: number;
+  z: number;
+  radius: number;
+}
+
+export interface ForestCollisionEnv {
+  collectTrunks?: (px: number, pz: number, radiusM: number, out: TrunkCircle[]) => void;
+  shrubDensityAt?: (px: number, pz: number) => number;
+}
 
 export interface PlayerState {
   x: number;
@@ -27,7 +38,9 @@ export interface PlayerState {
 
 const GRAVITY = 24;
 const JUMP_SPEED = 8.4;
+const PLAYER_RADIUS_M = 0.42;
 const _normal = { x: 0, y: 1, z: 0 };
+const _trunksScratch: TrunkCircle[] = [];
 
 export function stepPlayer(
   state: PlayerState,
@@ -36,6 +49,7 @@ export function stepPlayer(
   cfg: AppConfig,
   dtRaw: number,
   flatGroundY?: number,
+  forestEnv?: ForestCollisionEnv,
 ): void {
   const dt = clamp(dtRaw, 0, 0.05);
   const inp = controls.input;
@@ -103,8 +117,15 @@ export function stepPlayer(
     return;
   }
 
-  // Walking/running speed with slope check
-  const speed = inp.run ? cfg.RUN_SPEED_MPS : cfg.WALK_SPEED_MPS;
+  // Walking/running speed with slope check & thick undergrowth slowdown
+  let speed = inp.run ? cfg.RUN_SPEED_MPS : cfg.WALK_SPEED_MPS;
+  if (cfg.ENABLE_TREE_COLLISION && cfg.ENABLE_DENSE_FOREST && forestEnv?.shrubDensityAt) {
+    const shrub = forestEnv.shrubDensityAt(state.x, state.z);
+    if (shrub > 0.25) {
+      const slowT = clamp((shrub - 0.25) / 0.65, 0, 1);
+      speed *= lerp(1.0, 0.74, slowT);
+    }
+  }
   const nextX = state.x + moveX * speed * dt;
   const nextZ = state.z + moveZ * speed * dt;
   const nextGround = flatGroundY !== undefined ? flatGroundY : sampler.heightAt(nextX, nextZ);
@@ -116,6 +137,31 @@ export function stepPlayer(
     if (rise <= horiz * maxClimb || !state.grounded) {
       state.x = nextX;
       state.z = nextZ;
+    }
+  }
+
+  // Circle-vs-circle push-out against nearby tree trunks
+  if (cfg.ENABLE_TREE_COLLISION && cfg.ENABLE_DENSE_FOREST && forestEnv?.collectTrunks) {
+    forestEnv.collectTrunks(state.x, state.z, 4.5, _trunksScratch);
+    for (let pass = 0; pass < 2 && _trunksScratch.length > 0; pass++) {
+      for (let i = 0; i < _trunksScratch.length; i++) {
+        const t = _trunksScratch[i];
+        const minD = PLAYER_RADIUS_M + t.radius;
+        let dx = state.x - t.x;
+        let dz = state.z - t.z;
+        const dSq = dx * dx + dz * dz;
+        if (dSq < minD * minD) {
+          let dist = Math.sqrt(dSq);
+          if (dist < 1e-4) {
+            dx = 1;
+            dz = 0;
+            dist = 1;
+          }
+          const push = minD - dist;
+          state.x += (dx / dist) * push;
+          state.z += (dz / dist) * push;
+        }
+      }
     }
   }
 
