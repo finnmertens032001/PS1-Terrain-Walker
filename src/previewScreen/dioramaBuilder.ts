@@ -7,6 +7,7 @@
 import * as THREE from 'three';
 import { worldToLatLon } from '../core/geo';
 import { clamp } from '../core/math';
+import { getAllCaveEntrances } from '../caves/carveField';
 import type { WorldData } from '../worldBake/types';
 import { sampleWorldHeight } from '../worldCells/cellSlicer';
 
@@ -76,6 +77,7 @@ export class WorldDiorama {
   private readonly terrainMesh: THREE.Mesh;
   private readonly plinthMesh: THREE.Mesh;
   private readonly pinGroup = new THREE.Group();
+  private readonly caveMarkers: THREE.InstancedMesh | null = null;
   private readonly texture: THREE.DataTexture;
   private readonly scaleXZ: number;
   private readonly scaleY: number;
@@ -185,6 +187,30 @@ export class WorldDiorama {
     this.pinGroup.add(pole, head, ring);
     this.scene.add(this.pinGroup);
 
+    // Cave entrance markers (single instanced draw call)
+    if (world.caves && world.caves.totalEntrances > 0) {
+      const entrances = getAllCaveEntrances(world.caves);
+      const mGeo = new THREE.OctahedronGeometry(0.65, 0);
+      const mMat = new THREE.MeshBasicMaterial({ color: 0xc86d42 });
+      const inst = new THREE.InstancedMesh(mGeo, mMat, entrances.length);
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < entrances.length; i++) {
+        const e = entrances[i];
+        const h = sampleWorldHeight(world, e.position.x, e.position.z, 1) ?? e.position.y;
+        dummy.position.set(
+          (e.position.x - this.cx) * this.scaleXZ,
+          (h - this.baseY) * this.scaleY + 1.15,
+          (e.position.z - this.cz) * this.scaleXZ,
+        );
+        dummy.scale.setScalar(e.kind === 'shaft' ? 1.15 : 0.9);
+        dummy.updateMatrix();
+        inst.setMatrixAt(i, dummy.matrix);
+      }
+      inst.instanceMatrix.needsUpdate = true;
+      this.caveMarkers = inst;
+      this.scene.add(inst);
+    }
+
     this.setSpawnWorld(this.cx, this.cz);
   }
 
@@ -227,6 +253,8 @@ export class WorldDiorama {
     (this.terrainMesh.material as THREE.Material).dispose();
     this.plinthMesh.geometry.dispose();
     (this.plinthMesh.material as THREE.Material).dispose();
+    this.caveMarkers?.geometry.dispose();
+    if (this.caveMarkers) (this.caveMarkers.material as THREE.Material).dispose();
     this.pinGroup.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {
         const m = obj as THREE.Mesh;

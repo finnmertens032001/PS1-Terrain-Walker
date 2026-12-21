@@ -147,6 +147,7 @@ function isValidCachedWorld(
   if (!Array.isArray(world.tiles) || world.tiles.length !== expectedGridSize * expectedGridSize) {
     return false;
   }
+  if (!world.caves || !Array.isArray(world.caves.systems)) return false;
   return world.tiles.every(
     (t) =>
       t &&

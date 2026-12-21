@@ -61,6 +61,7 @@ export interface GenerateFarSubCellParams {
   spacingM: number;
   sampleAt: (wx: number, wz: number) => ForestSample | null;
   heightAt: (wx: number, wz: number) => number | null;
+  excludeAt?: (wx: number, wz: number) => boolean;
 }
 
 /**
@@ -88,6 +89,7 @@ export function generateFarSubCellInstances(params: GenerateFarSubCellParams): F
 
       const sample = sampleAt(wx, wz);
       if (!sample || sample.species === SPECIES_NONE || sample.density < 0.08) continue;
+      if (params.excludeAt && params.excludeAt(wx, wz)) continue;
 
       const keepRoll = hash2D(hx, hz, seedBase + 7);
       const prob = clamp(Math.pow(Math.min(1, sample.density * 1.18), 1.05) * 0.96, 0, 0.98);
@@ -318,6 +320,7 @@ export class FarForestSystem {
   private world: WorldData | null = null;
   private reliefScale = 1.0;
   private sampleFn: ((wx: number, wz: number) => ForestSample | null) | null = null;
+  private excludeFn: ((wx: number, wz: number) => boolean) | undefined = undefined;
 
   private lastBuildX = NaN;
   private lastBuildZ = NaN;
@@ -377,6 +380,12 @@ export class FarForestSystem {
 
   setVisible(visible: boolean): void {
     this.parent.visible = visible;
+  }
+
+  setExclusionPredicate(fn: ((wx: number, wz: number) => boolean) | undefined): void {
+    this.excludeFn = fn;
+    this.cache.clear();
+    this.buildDirty = true;
   }
 
   setMaxRadius(radiusM: number): void {
@@ -535,6 +544,7 @@ export class FarForestSystem {
           spacingM: job.spacingM,
           sampleAt,
           heightAt: (wx, wz) => sampleWorldHeight(world, wx, wz, this.reliefScale),
+          excludeAt: this.excludeFn,
         });
         this.cache.set(job.key, packed);
       }

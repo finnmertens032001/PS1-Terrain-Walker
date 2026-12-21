@@ -240,11 +240,14 @@ export class PreviewScreen {
     const st = world.stats;
     const kmW = (world.worldBounds.widthM / 1000).toFixed(1);
     const kmD = (world.worldBounds.depthM / 1000).toFixed(1);
+    const caveNote = world.caves
+      ? ` · ${world.caves.systems.length} caves (${world.caves.totalEntrances} openings)`
+      : '';
     this.statsEl.textContent =
       `Elev ${Math.round(st.minElevationM)}–${Math.round(st.maxElevationM)} m · ` +
       `Water ${(st.waterRatio * 100).toFixed(1)}% · ` +
       `Forest ${(st.forestRatio * 100).toFixed(1)}% · ` +
-      `${kmW}×${kmD} km`;
+      `${kmW}×${kmD} km${caveNote}`;
 
     const osmNote = st.osmTilesFallback > 0
       ? `OSM ${st.osmTilesOk}/${world.tiles.length}`

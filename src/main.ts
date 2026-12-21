@@ -415,18 +415,47 @@ const DEBUG_VIEW_LABELS = [
   'No Far Canopy',
   'No Ground Detail',
   'Forest Density',
+  'Cave Volume',
 ] as const;
 let debugViewMode = 0;
 function cycleDebugView(): void {
   debugViewMode = (debugViewMode + 1) % DEBUG_VIEW_LABELS.length;
-  sharedUniforms.uDebugView.value = debugViewMode;
+  sharedUniforms.uDebugView.value = debugViewMode === 5 ? 0 : debugViewMode;
+  cellWorld.setCaveDebugVisible(debugViewMode === 5);
   hud.setDebugViewLabel(debugViewMode, DEBUG_VIEW_LABELS[debugViewMode]);
 }
+function teleportToNearestCaveEntrance(): void {
+  if (!boundedActive || mode !== 'terrain') return;
+  const nearest = cellWorld.findNearestCaveEntrance(player.x, player.z);
+  if (!nearest) {
+    hud.setStatus('No cave entrances found in this world');
+    return;
+  }
+  const e = nearest.entrance;
+  // Stand slightly outside the hillside opening (or slightly back from a shaft rim), facing in
+  const offsetM = e.kind === 'shaft' ? e.radius + 4 : 6;
+  const tx = e.kind === 'shaft' ? e.position.x + offsetM : e.position.x - e.dir.x * offsetM;
+  const tz = e.kind === 'shaft' ? e.position.z : e.position.z - e.dir.z * offsetM;
+  const cl = cellWorld.clampPlayerToBorder(tx, tz);
+  const ty = (cellWorld.heightAt(cl.x, cl.z) ?? e.position.y) + CONFIG.PLAYER_EYE_HEIGHT_M;
+  player.x = cl.x;
+  player.y = ty;
+  player.z = cl.z;
+  player.vy = 0;
+  player.grounded = true;
+  player.waitingForTerrain = false;
+  controls.yaw = Math.atan2(-(e.position.x - cl.x), -(e.position.z - cl.z));
+  controls.pitch = e.kind === 'shaft' ? -0.45 : -0.1;
+  hud.setStatus(
+    `Teleported to cave #${e.systemId} (${e.kind}, slope ${e.slopeDeg.toFixed(0)}°, r=${e.radius.toFixed(1)}m, was ${nearest.distM.toFixed(0)}m away)`,
+  );
+}
 window.addEventListener('keydown', (e) => {
-  if (e.code !== 'KeyB' || e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+  if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
   const tag = (e.target as HTMLElement | null)?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-  cycleDebugView();
+  if (e.code === 'KeyB') cycleDebugView();
+  else if (e.code === 'KeyK') teleportToNearestCaveEntrance();
 });
 
 function handleResize(): void {
@@ -549,7 +578,7 @@ function tick(): void {
   camera.rotation.x = controls.pitch;
 
   if (boundedActive && mode === 'terrain') {
-    borderFade = cellWorld.update(player.x, player.z, camera).borderFadeFactor;
+    borderFade = cellWorld.update(player.x, player.z, camera, player.y).borderFadeFactor;
   }
 
   sharedUniforms.uCameraPos.value.copy(_playerVec);
@@ -650,7 +679,9 @@ function tick(): void {
         ? (boundedActive
           ? (() => {
               const cs = cellWorld.getStats();
-              return `cells:${cs.visibleCells} hi:${cs.hiResCells} tr:${fmtK(cs.vegInstances)} far:${fmtK(cs.farVegInstances)}`;
+              const cv = cellWorld.getCaveStats();
+              const cvTag = cv.drawCalls > 0 || cv.buildQueue > 0 ? ` cv:${fmtK(cv.triangles)}/${cv.drawCalls}` : '';
+              return `cells:${cs.visibleCells} hi:${cs.hiResCells} tr:${fmtK(cs.vegInstances)} far:${fmtK(cs.farVegInstances)}${cvTag}`;
             })()
           : `tr:${fmtK(vc.nearTrees)}/${fmtK(vc.midClumps)} wt:${fmtK(world.water.getTriangleCount())}`)
         : undefined;

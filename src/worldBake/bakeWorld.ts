@@ -13,6 +13,7 @@ import { createBrowserImageDecoder } from '../data/imagery';
 import { OverpassClient, type OverpassBounds } from '../data/overpass';
 import { RegionalBiomeCache, type RegionalBiomeInfo } from '../data/regionalBiome';
 import type { DemTile, ImageDecoder, OsmChunkData, RgbaImage, TileKey } from '../data/types';
+import { generateCaveWorld } from '../caves/generator';
 import { bakeTile, type BakeTileOsmResult } from './bakeTile';
 import {
   WORLD_BAKE_VERSION,
@@ -354,9 +355,8 @@ export async function bakeWorld(opts: BakeWorldOptions): Promise<WorldData> {
     );
 
     const stats = computeWorldStats(results);
-    emitProgress(totalTiles, 'done', `World baked (${totalTiles} tiles).`);
-
-    return {
+    emitProgress(totalTiles, 'caves', 'Generating cave systems...');
+    const worldData: WorldData = {
       version: WORLD_BAKE_VERSION,
       cacheKey,
       center: { lat: opts.lat, lon: opts.lon },
@@ -368,6 +368,10 @@ export async function bakeWorld(opts: BakeWorldOptions): Promise<WorldData> {
       tiles: results,
       stats,
     };
+    worldData.caves = generateCaveWorld(worldData);
+    emitProgress(totalTiles, 'done', `World baked (${totalTiles} tiles, ${worldData.caves.totalEntrances} cave openings).`);
+
+    return worldData;
   } finally {
     signal?.removeEventListener('abort', onAbort);
     if (ownsOverpass) {

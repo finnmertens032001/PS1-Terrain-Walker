@@ -19,9 +19,10 @@ import type {
   WaterFeature,
   WoodlandFeature,
 } from '../data/types';
+import type { CaveWorldData } from '../caves/types';
 import type { GroundBiomeId } from '../textures/groundData';
 
-export const WORLD_BAKE_VERSION = 1;
+export const WORLD_BAKE_VERSION = 2;
 export const WORLD_ZOOM = 13;
 export const WORLD_GRID_SIZE = 5;
 
@@ -154,6 +155,8 @@ export interface WorldData {
   /** Row-major array of gridSize * gridSize tiles (gridY * gridSize + gridX). */
   tiles: TileData[];
   stats: WorldStats;
+  /** Deterministic procedural cave systems generated for this bounded world. */
+  caves?: CaveWorldData;
 }
 
 export type BakeProgressPhase =
@@ -163,6 +166,7 @@ export type BakeProgressPhase =
   | 'osm'
   | 'naturalize'
   | 'forest'
+  | 'caves'
   | 'done';
 
 export interface BakeProgress {

@@ -10,6 +10,19 @@
  */
 
 import * as THREE from 'three';
+import { CaveCarveField, findNearestCaveEntrance } from '../caves/carveField';
+import { CaveMeshManager, type CaveMeshStats } from '../caves/caveMeshManager';
+import {
+  CAVE_HOLE_CUT_RADIUS_M,
+  CAVE_OVERLAP_MARGIN_M,
+  CAVE_VEG_EXCLUSION_MARGIN_M,
+} from '../caves/constants';
+import {
+  getEntrancesNearBounds,
+  isPointInCaveOpening,
+  isPointInOpeningHole,
+} from '../caves/density';
+import type { CaveEntrance, CaveWorldData } from '../caves/types';
 import type { PsxSharedUniforms } from '../style/psxShaderChunks';
 import { createTerrainMaterial } from '../terrain/terrainShader';
 import type { FoliageTextureSet } from '../textures/foliage';
@@ -78,9 +91,12 @@ export class CellWorldManager {
   private readonly groundDetail: GroundDetailTextureSet;
   readonly vegetation: CellVegetationSystem;
   private readonly farForest: FarForestSystem;
+  private readonly caveMeshes: CaveMeshManager;
 
   private world: WorldData | null = null;
   private grid: CellGrid | null = null;
+  private caveField: CaveCarveField | null = null;
+  private readonly caveHoleEntrances = new Map<number, CaveEntrance[]>();
   private tileRes: TileRenderResources[] = [];
   private cells: CellRuntime[] = [];
   private borderVoid: THREE.Group | null = null;
@@ -123,12 +139,15 @@ export class CellWorldManager {
     this.vegetation.setVisible(false);
     this.farForest = new FarForestSystem(scene, tex.foliage, this.cfg.vegMidRadiusM, this.cfg.maxDrawM);
     this.farForest.setVisible(false);
+    this.caveMeshes = new CaveMeshManager(scene, tex.cliff, tex.grimeOverlay, shared);
+    this.caveMeshes.setVisible(false);
   }
 
   loadWorld(world: WorldData, reliefScale = 1, targetCellSizeM = DEFAULT_CELL_SIZE_M): void {
     this.clearWorld();
     this.world = world;
     this.reliefScale = reliefScale;
+    this.caveField = world.caves ? new CaveCarveField(world.caves) : null;
     this.baseElevation = (world.stats.minElevationM + world.stats.maxElevationM) * 0.5 * reliefScale;
     this.grid = sliceWorldIntoCells(world, targetCellSizeM);
 
@@ -166,10 +185,40 @@ export class CellWorldManager {
       ),
     }));
 
+    this.caveHoleEntrances.clear();
+    if (world.caves && world.caves.totalEntrances > 0) {
+      for (const spec of this.grid.cells) {
+        const near = getEntrancesNearBounds(
+          world.caves,
+          spec.minX,
+          spec.maxX,
+          spec.minZ,
+          spec.maxZ,
+          CAVE_OVERLAP_MARGIN_M,
+        );
+        if (near.length > 0) this.caveHoleEntrances.set(spec.index, near);
+      }
+      const caves = world.caves;
+      const excludeFn = (wx: number, wz: number) =>
+        isPointInCaveOpening(caves, wx, wz, CAVE_VEG_EXCLUSION_MARGIN_M);
+      this.vegetation.setExclusionPredicate(excludeFn);
+      this.farForest.setExclusionPredicate(excludeFn);
+    } else {
+      this.vegetation.setExclusionPredicate(null);
+      this.farForest.setExclusionPredicate(undefined);
+    }
+
     this.borderVoid = buildBorderVoidGroup(world.worldBounds, 0x0b0d10);
     this.group.add(this.borderVoid);
     this.vegetation.setWorld(world, this.grid, reliefScale, 1.0);
     this.farForest.setWorld(world, reliefScale, (wx, wz) => this.vegetation.sampleForestAt(wx, wz));
+    this.caveMeshes.setWorld(
+      world,
+      world.caves ?? null,
+      this.caveField,
+      reliefScale,
+      this.tileRes.map((r) => r.tileTex),
+    );
     this.stats.totalCells = this.cells.length;
   }
 
@@ -185,6 +234,19 @@ export class CellWorldManager {
     return this.grid;
   }
 
+  getCaves(): CaveWorldData | null {
+    return this.world?.caves ?? null;
+  }
+
+  getCaveField(): CaveCarveField | null {
+    return this.caveField;
+  }
+
+  findNearestCaveEntrance(wx: number, wz: number): { entrance: CaveEntrance; distM: number } | null {
+    if (!this.world?.caves) return null;
+    return findNearestCaveEntrance(this.world.caves, wx, wz);
+  }
+
   getBaseElevation(): number {
     return this.baseElevation;
   }
@@ -198,6 +260,15 @@ export class CellWorldManager {
     this.group.visible = visible;
     this.vegetation.setVisible(visible);
     this.farForest.setVisible(visible);
+    this.caveMeshes.setVisible(visible);
+  }
+
+  setCaveDebugVisible(visible: boolean): void {
+    this.caveMeshes.setDebugVisible(visible);
+  }
+
+  getCaveStats(): CaveMeshStats {
+    return this.caveMeshes.getStats();
   }
 
   setFarTreesMaxRadius(radiusM: number): void {
@@ -234,7 +305,12 @@ export class CellWorldManager {
    * Updates frustum culling, cell LOD meshes, hi-res imagery radius, and
    * instanced vegetation batches around the player.
    */
-  update(playerX: number, playerZ: number, camera: THREE.PerspectiveCamera): CellWorldStats {
+  update(
+    playerX: number,
+    playerZ: number,
+    camera: THREE.PerspectiveCamera,
+    playerY = 0,
+  ): CellWorldStats {
     if (!this.world || !this.grid || !this.visible) {
       return this.stats;
     }
@@ -275,15 +351,18 @@ export class CellWorldManager {
         continue;
       }
 
-      // Hi-res imagery strictly inside player radius
+      // Hi-res imagery strictly inside player radius; cut cave holes only within 350 m
       const wantHiRes = distM <= this.cfg.hiResRadiusM;
-      const needSwapGeo = rt.lod !== nextLod || rt.hiResActive !== wantHiRes;
+      const wantHole =
+        this.caveHoleEntrances.has(spec.index) && distM <= CAVE_HOLE_CUT_RADIUS_M;
+      const curHole = rt.mesh?.userData?.hasCaveHole === true;
+      const needSwapGeo = rt.lod !== nextLod || rt.hiResActive !== wantHiRes || curHole !== wantHole;
       if ((!rt.mesh || needSwapGeo) && builtThisFrame < buildBudgetPerFrame) {
-        this.ensureCellMesh(rt, nextLod, wantHiRes);
+        this.ensureCellMesh(rt, nextLod, wantHiRes, wantHole);
         builtThisFrame++;
       } else if (rt.mesh && !wantHiRes && rt.hiResActive) {
         this.releaseHiRes(rt);
-        this.ensureCellMesh(rt, nextLod, false);
+        this.ensureCellMesh(rt, nextLod, false, wantHole);
       }
 
       if (!rt.mesh) continue;
@@ -307,6 +386,7 @@ export class CellWorldManager {
       2.0,
     );
     const far = this.farForest.update(playerX, playerZ);
+    const cave = this.caveMeshes.update(playerX, playerY, playerZ);
 
     const borderFadeFactor = computeBorderFogFade(
       playerX,
@@ -325,22 +405,31 @@ export class CellWorldManager {
       vegCells: veg.cells,
       vegInstances: veg.instances,
       farVegInstances: far.instances,
-      triangles: Math.round(terrainTris + veg.triangles + far.triangles),
-      drawCalls: terrainCalls + veg.drawCalls + far.drawCalls,
+      triangles: Math.round(terrainTris + veg.triangles + far.triangles + cave.triangles),
+      drawCalls: terrainCalls + veg.drawCalls + far.drawCalls + cave.drawCalls,
       borderFadeFactor,
     };
     return this.stats;
   }
 
-  private ensureCellMesh(rt: CellRuntime, lod: CellLod, wantHiRes: boolean): void {
+  private ensureCellMesh(
+    rt: CellRuntime,
+    lod: CellLod,
+    wantHiRes: boolean,
+    wantHole = false,
+  ): void {
     const world = this.world!;
     const tile = world.tiles[rt.spec.tileIndex];
     const tRes = this.tileRes[rt.spec.tileIndex];
     const segs = this.cfg.segments[lod];
-    const geoKey = `${lod}:${wantHiRes ? 1 : 0}`;
+    const geoKey = `${lod}:${wantHiRes ? 1 : 0}:${wantHole ? 'h' : 's'}`;
     let geo = rt.geoCache.get(geoKey);
     if (!geo) {
-      geo = buildCellGeometry(world, rt.spec, segs, this.reliefScale, wantHiRes);
+      const holeEnts = wantHole ? this.caveHoleEntrances.get(rt.spec.index) : undefined;
+      const holeFn = holeEnts
+        ? (wx: number, wz: number) => isPointInOpeningHole(holeEnts, wx, wz, 0)
+        : undefined;
+      geo = buildCellGeometry(world, rt.spec, segs, this.reliefScale, wantHiRes, 18, 280, holeFn);
       rt.geoCache.set(geoKey, geo);
     }
 
@@ -368,11 +457,13 @@ export class CellWorldManager {
       const m = new THREE.Mesh(geo, mat);
       m.position.set(rt.spec.centerX, 0, rt.spec.centerZ);
       m.frustumCulled = false; // We already frustum-cull via CellRuntime.sphere
+      m.userData.hasCaveHole = wantHole;
       this.group.add(m);
       rt.mesh = m;
     } else {
       rt.mesh.geometry = geo;
       rt.mesh.material = mat;
+      rt.mesh.userData.hasCaveHole = wantHole;
     }
     rt.lod = lod;
   }
@@ -422,10 +513,13 @@ export class CellWorldManager {
     }
     this.world = null;
     this.grid = null;
+    this.caveField = null;
+    this.caveHoleEntrances.clear();
   }
 
   dispose(): void {
     this.clearWorld();
+    this.caveMeshes.dispose();
     this.vegetation.dispose();
     this.farForest.dispose();
     this.groundDetail.dispose();

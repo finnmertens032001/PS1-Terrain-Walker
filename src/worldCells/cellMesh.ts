@@ -30,6 +30,7 @@ export function buildCellGeometry(
   useLocalUv: boolean,
   skirtDepthM = 18,
   borderDropM = 280,
+  holePredicate?: (wx: number, wz: number) => boolean,
 ): THREE.BufferGeometry {
   const seg = Math.max(2, Math.round(segments));
   const rowVerts = seg + 1;
@@ -84,18 +85,38 @@ export function buildCellGeometry(
   const indices = new Uint32Array((mainTris + skirtTris) * 3);
   let ptr = 0;
 
+  const isHoleTri = (i0: number, i1: number, i2: number): boolean => {
+    if (!holePredicate) return false;
+    const x0 = positions[i0 * 3] + cell.centerX;
+    const z0 = positions[i0 * 3 + 2] + cell.centerZ;
+    const x1 = positions[i1 * 3] + cell.centerX;
+    const z1 = positions[i1 * 3 + 2] + cell.centerZ;
+    const x2 = positions[i2 * 3] + cell.centerX;
+    const z2 = positions[i2 * 3 + 2] + cell.centerZ;
+    return (
+      holePredicate(x0, z0) ||
+      holePredicate(x1, z1) ||
+      holePredicate(x2, z2) ||
+      holePredicate((x0 + x1 + x2) / 3, (z0 + z1 + z2) / 3)
+    );
+  };
+
   for (let iz = 0; iz < seg; iz++) {
     for (let ix = 0; ix < seg; ix++) {
       const a = iz * rowVerts + ix;
       const b = a + 1;
       const c = a + rowVerts;
       const d = c + 1;
-      indices[ptr++] = a;
-      indices[ptr++] = c;
-      indices[ptr++] = b;
-      indices[ptr++] = b;
-      indices[ptr++] = c;
-      indices[ptr++] = d;
+      if (!isHoleTri(a, c, b)) {
+        indices[ptr++] = a;
+        indices[ptr++] = c;
+        indices[ptr++] = b;
+      }
+      if (!isHoleTri(b, c, d)) {
+        indices[ptr++] = b;
+        indices[ptr++] = c;
+        indices[ptr++] = d;
+      }
     }
   }
 
@@ -156,7 +177,7 @@ export function buildCellGeometry(
   geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
   geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
   geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  geo.setIndex(new THREE.BufferAttribute(indices, 1));
+  geo.setIndex(new THREE.BufferAttribute(ptr < indices.length ? indices.subarray(0, ptr) : indices, 1));
   geo.computeBoundingSphere();
   geo.computeBoundingBox();
   return geo;

@@ -102,6 +102,7 @@ export class CellVegetationSystem {
   private fields: ForestField[] = [];
   private reliefScale = 1;
   private densityScale = 1;
+  private excludeAt: ((wx: number, wz: number) => boolean) | null = null;
   private readonly _mat = new THREE.Matrix4();
   private readonly _pos = new THREE.Vector3();
   private readonly _quat = new THREE.Quaternion();
@@ -147,6 +148,11 @@ export class CellVegetationSystem {
 
   setVisible(visible: boolean): void {
     this.parent.visible = visible;
+  }
+
+  setExclusionPredicate(fn: ((wx: number, wz: number) => boolean) | null): void {
+    this.excludeAt = fn;
+    this.clearBatches();
   }
 
   setDensityScale(scale: number): void {
@@ -333,6 +339,7 @@ export class CellVegetationSystem {
 
     for (const inst of rawInstances) {
       if (inst.species === SPECIES_NONE) continue;
+      if (this.excludeAt && this.excludeAt(inst.wx, inst.wz)) continue;
       const y = sampleWorldHeight(world, inst.wx, inst.wz, this.reliefScale);
       if (y === null) continue;
 
