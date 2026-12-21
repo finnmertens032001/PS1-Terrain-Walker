@@ -88,54 +88,176 @@ function buildStoneFloor(size = 128): THREE.CanvasTexture {
   return finalizePixelTexture(canvas, ctx, STONE_PALETTE, 0.5, 40, true);
 }
 
-function buildForestCanopyTexture(size = 128): THREE.CanvasTexture {
-  const { canvas, ctx } = makeCanvas(size, size);
-  // Deep self-shadowed canopy base
-  ctx.fillStyle = 'rgb(20, 32, 16)';
-  ctx.fillRect(0, 0, size, size);
+function srgbByteToLinear(c: number): number {
+  const s = c / 255;
+  return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+}
 
-  // Tileable overlapping tree crowns (3x3 wrapped stamps) with upper highlight & lower shadow relief
-  const crownCount = 96;
-  for (let i = 0; i < crownCount; i++) {
-    const cx = hash2D(i, 1, 7411) * size;
-    const cy = hash2D(i, 2, 7417) * size;
-    const rad = 5 + hash2D(i, 3, 7433) * 7;
-    const tint = hash2D(i, 4, 7451);
-    const darkR = Math.round(22 + tint * 16);
-    const darkG = Math.round(36 + tint * 22);
-    const darkB = Math.round(18 + tint * 10);
-    const litR = Math.round(42 + tint * 24);
-    const litG = Math.round(64 + tint * 28);
-    const litB = Math.round(28 + tint * 14);
+/** Average Rec.709 linear luminance of an sRGB RGBA buffer (used for ~1.0 relief normalization). */
+export function computeCanopyLinearMeanLuma(data: Uint8ClampedArray): number {
+  const pixels = data.length / 4;
+  if (pixels === 0) return 0.2;
+  let sum = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    sum +=
+      0.2126 * srgbByteToLinear(data[i]) +
+      0.7152 * srgbByteToLinear(data[i + 1]) +
+      0.0722 * srgbByteToLinear(data[i + 2]);
+  }
+  return Math.max(0.01, sum / pixels);
+}
 
-    for (let ox = -1; ox <= 1; ox++) {
-      for (let oy = -1; oy <= 1; oy++) {
-        const px = cx + ox * size;
-        const py = cy + oy * size;
-        if (px < -rad * 2 || px > size + rad * 2 || py < -rad * 2 || py > size + rad * 2) continue;
-        // Shadow drop underneath crown for vertical fake relief
-        ctx.fillStyle = 'rgb(14, 22, 11)';
-        ctx.beginPath();
-        ctx.arc(px + 1.5, py + 2.5, rad * 1.05, 0, Math.PI * 2);
-        ctx.fill();
-        // Crown body
-        ctx.fillStyle = `rgb(${darkR},${darkG},${darkB})`;
-        ctx.beginPath();
-        ctx.arc(px, py, rad, 0, Math.PI * 2);
-        ctx.fill();
-        // Sunlit top-left tuft highlight
-        ctx.fillStyle = `rgb(${litR},${litG},${litB})`;
-        ctx.beginPath();
-        ctx.arc(px - rad * 0.22, py - rad * 0.25, rad * 0.56, 0, Math.PI * 2);
-        ctx.fill();
-      }
+function clampCanopyByte(v: number): number {
+  return v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
+}
+
+function stampCanopyLobe(
+  data: Uint8ClampedArray,
+  size: number,
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  angle: number,
+  r: number,
+  g: number,
+  b: number,
+  alpha: number,
+): void {
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const bound = Math.ceil(Math.max(rx, ry)) + 1;
+  const inv = 1 - alpha;
+  for (let dy = -bound; dy <= bound; dy++) {
+    for (let dx = -bound; dx <= bound; dx++) {
+      // Slightly organic wobble so clumps never read as neat geometric ellipses
+      const lx = dx * cos + dy * sin;
+      const ly = -dx * sin + dy * cos;
+      const qx = lx / rx;
+      const qy = ly / ry;
+      const distSq = qx * qx + qy * qy;
+      if (distSq > 1.0) continue;
+      const edge = distSq > 0.72 ? (1.0 - distSq) / 0.28 : 1.0;
+      const a = alpha * edge;
+      const ai = 1 - a;
+      const wx = ((Math.round(cx + dx) % size) + size) % size;
+      const wy = ((Math.round(cy + dy) % size) + size) % size;
+      const idx = (wy * size + wx) * 4;
+      data[idx] = clampCanopyByte(data[idx] * ai + r * a);
+      data[idx + 1] = clampCanopyByte(data[idx + 1] * ai + g * a);
+      data[idx + 2] = clampCanopyByte(data[idx + 2] * ai + b * a);
+      data[idx + 3] = 255;
+      void inv;
+    }
+  }
+}
+
+/**
+ * Generates a tileable irregular clustered tree-crown relief buffer (128x128 max).
+ * Balanced around mid-bright tones with sunlit tops, shaded inter-crown gaps,
+ * and sparse birch/larch accents, quantized to EARTHY_TERRAIN_PALETTE.
+ */
+export function fillForestCanopyBuffer(data: Uint8ClampedArray, size = 128): void {
+  // 1. Mid-tone isotropic canopy mat (no black base holes)
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const idx = (y * size + x) * 4;
+      const coarse = tileableNoise2D((x / size) * 5, (y / size) * 5, 5, 5, 7403);
+      const med = tileableNoise2D((x / size) * 11, (y / size) * 11, 11, 11, 7417);
+      const fine = tileableNoise2D((x / size) * 23, (y / size) * 23, 23, 23, 7433);
+      const grit = (hash2D(x, y, 7451) - 0.5) * 16;
+      const shade = (coarse - 0.5) * 32 + (med - 0.5) * 26 + (fine - 0.5) * 20 + grit;
+      data[idx] = clampCanopyByte(78 + shade * 0.85);
+      data[idx + 1] = clampCanopyByte(96 + shade);
+      data[idx + 2] = clampCanopyByte(56 + shade * 0.65);
+      data[idx + 3] = 255;
     }
   }
 
-  const img = ctx.getImageData(0, 0, size, size);
-  applyGrime(img.data, size, size, 7477, 0.28);
+  // 2. Irregular overlapping crown clusters (multi-lobe clumps, varying size/aspect/angle)
+  const clusterCount = 74;
+  for (let i = 0; i < clusterCount; i++) {
+    const cx = hash2D(i, 1, 7457) * size;
+    const cy = hash2D(i, 2, 7459) * size;
+    const baseRad = 3.6 + hash2D(i, 3, 7477) * 5.8;
+    const speciesRoll = hash2D(i, 4, 7481);
+    const isBirchLarch = speciesRoll > 0.86;
+    const isDarkGap = speciesRoll < 0.2;
+    const lobes = 3 + Math.floor(hash2D(i, 5, 7487) * 4);
+
+    // Subtle inter-crown shadow trough on lower-right side
+    stampCanopyLobe(
+      data,
+      size,
+      cx + 1.8,
+      cy + 2.2,
+      baseRad * 1.12,
+      baseRad * 0.92,
+      hash2D(i, 6, 7489) * Math.PI,
+      42,
+      54,
+      32,
+      0.42,
+    );
+
+    // Overlapping irregular sub-lobes forming an uneven crown silhouette
+    for (let k = 0; k < lobes; k++) {
+      const ang = hash2D(i, k * 3 + 10, 7499) * Math.PI * 2;
+      const off = (0.25 + hash2D(i, k * 3 + 11, 7507) * 0.65) * baseRad;
+      const lx = cx + Math.cos(ang) * off;
+      const ly = cy + Math.sin(ang) * off;
+      const rx = baseRad * (0.45 + hash2D(i, k * 3 + 12, 7517) * 0.45);
+      const ry = baseRad * (0.38 + hash2D(i, k * 3 + 13, 7523) * 0.45);
+      const rot = hash2D(i, k * 3 + 14, 7529) * Math.PI;
+      const tone = hash2D(i, k * 3 + 15, 7537);
+
+      let br = 82 + tone * 26;
+      let bg = 104 + tone * 30;
+      let bb = 58 + tone * 16;
+      if (isBirchLarch) {
+        br = 128 + tone * 24;
+        bg = 136 + tone * 22;
+        bb = 78 + tone * 18;
+      } else if (isDarkGap) {
+        br = 46 + tone * 16;
+        bg = 60 + tone * 20;
+        bb = 34 + tone * 12;
+      }
+      stampCanopyLobe(data, size, lx, ly, rx, ry, rot, br, bg, bb, 0.72);
+    }
+
+    // Sunlit top-left irregular crown tuft highlight
+    if (!isDarkGap) {
+      stampCanopyLobe(
+        data,
+        size,
+        cx - baseRad * 0.28,
+        cy - baseRad * 0.28,
+        baseRad * 0.46,
+        baseRad * 0.36,
+        hash2D(i, 9, 7541) * Math.PI,
+        isBirchLarch ? 162 : 122,
+        isBirchLarch ? 156 : 142,
+        isBirchLarch ? 96 : 78,
+        0.58,
+      );
+    }
+  }
+
+  applyGrime(data, size, size, 7477, 0.2);
+}
+
+function buildForestCanopyTexture(size = 128): THREE.CanvasTexture {
+  const safeSize = Math.min(Math.max(32, Math.round(size)), 128);
+  const { canvas, ctx } = makeCanvas(safeSize, safeSize);
+  const img = ctx.createImageData(safeSize, safeSize);
+  fillForestCanopyBuffer(img.data, safeSize);
   ctx.putImageData(img, 0, 0);
-  return finalizePixelTexture(canvas, ctx, EARTHY_TERRAIN_PALETTE, 0.35, 24, true);
+  const tex = finalizePixelTexture(canvas, ctx, EARTHY_TERRAIN_PALETTE, 0.35, 26, true);
+  // Store exact linear mean luminance of the quantized canvas so shader relief averages ~1.0
+  const quantized = ctx.getImageData(0, 0, safeSize, safeSize).data;
+  tex.userData.meanLuma = computeCanopyLinearMeanLuma(quantized);
+  return tex;
 }
 
 function buildForestFloorTexture(size = 128): THREE.CanvasTexture {

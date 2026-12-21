@@ -645,6 +645,8 @@ export interface GenerateCellParams {
   cellX: number;
   cellZ: number;
   cellSizeM: number;
+  originX?: number;   // real world X of the cell's min corner
+  originZ?: number;   // real world Z of the cell's min corner
   band: 'near' | 'mid';
   densityScale: number;
   maxInstances: number;
@@ -660,8 +662,8 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
   if (densityScale <= 0.01 || maxInstances <= 0) return [];
 
   const out: ForestInstance[] = [];
-  const minX = cellX * cellSizeM;
-  const minZ = cellZ * cellSizeM;
+  const minX = params.originX ?? cellX * cellSizeM;
+  const minZ = params.originZ ?? cellZ * cellSizeM;
 
   // Dense NEAR stand: ~2.1m base spacing (~1 tree per 4.4 m^2 at density=1), scaled smoothly with densityScale
   // MID band: ~14m clump spacing (each clump depicts 5-10 trees)

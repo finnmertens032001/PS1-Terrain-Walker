@@ -1,0 +1,434 @@
+/**
+ * Bounded-world cell manager:
+ * - Slices baked 5x5 z13 WorldData into ~256 m cells
+ * - Reuses existing PSX terrain shader (createTerrainMaterial), shared per z13 tile
+ * - Distance LOD (0/1/2) with hysteresis + frustum culling
+ * - Hi-res imagery ONLY within a radius of the player (cropped from z13 tile with
+ *   optional crisp nearest/linear upgrade, reverting to shared low-res tile outside)
+ * - Instanced vegetation batches per cell (CellVegetationSystem)
+ * - Hard border handling: void apron, fog fade factor, and invisible wall clamp
+ */
+
+import * as THREE from 'three';
+import type { PsxSharedUniforms } from '../style/psxShaderChunks';
+import { createTerrainMaterial } from '../terrain/terrainShader';
+import type { FoliageTextureSet } from '../textures/foliage';
+import { createGroundDetailTextures, type GroundDetailTextureSet } from '../textures/groundDetail';
+import type { TileData, WorldData } from '../worldBake/types';
+import { buildBorderVoidGroup, buildCellGeometry } from './cellMesh';
+import {
+  chooseCellLod,
+  clampToWorldBorder,
+  computeBorderFogFade,
+  sampleWorldHeight,
+  sampleWorldNormal,
+  sliceWorldIntoCells,
+} from './cellSlicer';
+import {
+  makeCellHiResTexture,
+  makeForestDensityTexture,
+  makeTileSatTexture,
+  makeWaterBedTexture,
+} from './cellTextures';
+import { CellVegetationSystem } from './cellVegetation';
+import { FarForestSystem } from './farForest';
+import {
+  DEFAULT_CELL_LOD_CONFIG,
+  DEFAULT_CELL_SIZE_M,
+  type CellGrid,
+  type CellLod,
+  type CellLodConfig,
+  type CellSpec,
+  type CellWorldStats,
+} from './types';
+
+interface TileRenderResources {
+  tileTex: THREE.DataTexture;
+  forestTex: THREE.DataTexture;
+  waterBedTex: THREE.DataTexture;
+  material: THREE.MeshLambertMaterial;
+}
+
+interface CellRuntime {
+  spec: CellSpec;
+  mesh: THREE.Mesh | null;
+  lod: CellLod | null;
+  hiResActive: boolean;
+  hiResTex: THREE.DataTexture | null;
+  hiResMat: THREE.MeshLambertMaterial | null;
+  geoCache: Map<string, THREE.BufferGeometry>;
+  sphere: THREE.Sphere;
+}
+
+export interface CellTerrainTextures {
+  grimeOverlay: THREE.Texture;
+  cliff: THREE.Texture;
+  forestCanopy: THREE.Texture;
+  forestFloor: THREE.Texture;
+  foliage: FoliageTextureSet;
+  bark: THREE.Texture;
+}
+
+export class CellWorldManager {
+  private readonly scene: THREE.Scene;
+  private readonly group = new THREE.Group();
+  private readonly shared: PsxSharedUniforms;
+  private readonly tex: CellTerrainTextures;
+  private readonly cfg: CellLodConfig;
+  private readonly groundDetail: GroundDetailTextureSet;
+  readonly vegetation: CellVegetationSystem;
+  private readonly farForest: FarForestSystem;
+
+  private world: WorldData | null = null;
+  private grid: CellGrid | null = null;
+  private tileRes: TileRenderResources[] = [];
+  private cells: CellRuntime[] = [];
+  private borderVoid: THREE.Group | null = null;
+  private reliefScale = 1;
+  private baseElevation = 0;
+  private visible = false;
+
+  private readonly _frustum = new THREE.Frustum();
+  private readonly _projScreen = new THREE.Matrix4();
+  private stats: CellWorldStats = {
+    totalCells: 0,
+    visibleCells: 0,
+    lod0Cells: 0,
+    lod1Cells: 0,
+    lod2Cells: 0,
+    hiResCells: 0,
+    vegCells: 0,
+    vegInstances: 0,
+    farVegInstances: 0,
+    triangles: 0,
+    drawCalls: 0,
+    borderFadeFactor: 0,
+  };
+
+  constructor(
+    scene: THREE.Scene,
+    tex: CellTerrainTextures,
+    shared: PsxSharedUniforms,
+    cfg: Partial<CellLodConfig> = {},
+  ) {
+    this.scene = scene;
+    this.tex = tex;
+    this.shared = shared;
+    this.cfg = { ...DEFAULT_CELL_LOD_CONFIG, ...cfg };
+    this.groundDetail = createGroundDetailTextures();
+    this.group.name = 'bounded-cell-world';
+    this.group.visible = false;
+    scene.add(this.group);
+    this.vegetation = new CellVegetationSystem(scene, tex.foliage, tex.bark);
+    this.vegetation.setVisible(false);
+    this.farForest = new FarForestSystem(scene, tex.foliage, this.cfg.vegMidRadiusM, this.cfg.maxDrawM);
+    this.farForest.setVisible(false);
+  }
+
+  loadWorld(world: WorldData, reliefScale = 1, targetCellSizeM = DEFAULT_CELL_SIZE_M): void {
+    this.clearWorld();
+    this.world = world;
+    this.reliefScale = reliefScale;
+    this.baseElevation = (world.stats.minElevationM + world.stats.maxElevationM) * 0.5 * reliefScale;
+    this.grid = sliceWorldIntoCells(world, targetCellSizeM);
+
+    // One shared PSX terrain material per z13 tile (<= 25 materials for entire world)
+    this.tileRes = world.tiles.map((tile) => {
+      const tileTex = makeTileSatTexture(tile);
+      const forestTex = makeForestDensityTexture(tile);
+      const waterBedTex = makeWaterBedTexture(tile);
+      const material = createTerrainMaterial(
+        tileTex,
+        this.tex.grimeOverlay,
+        this.tex.cliff,
+        this.shared,
+        forestTex,
+        this.tex.forestCanopy,
+        this.tex.forestFloor,
+        waterBedTex,
+        null,
+        this.groundDetail,
+      );
+      return { tileTex, forestTex, waterBedTex, material };
+    });
+
+    this.cells = this.grid.cells.map((spec) => ({
+      spec,
+      mesh: null,
+      lod: null,
+      hiResActive: false,
+      hiResTex: null,
+      hiResMat: null,
+      geoCache: new Map(),
+      sphere: new THREE.Sphere(
+        new THREE.Vector3(spec.centerX, (spec.minY + spec.maxY) * 0.5 * reliefScale, spec.centerZ),
+        spec.boundingRadius * Math.max(1, reliefScale),
+      ),
+    }));
+
+    this.borderVoid = buildBorderVoidGroup(world.worldBounds, 0x0b0d10);
+    this.group.add(this.borderVoid);
+    this.vegetation.setWorld(world, this.grid, reliefScale, 1.0);
+    this.farForest.setWorld(world, reliefScale, (wx, wz) => this.vegetation.sampleForestAt(wx, wz));
+    this.stats.totalCells = this.cells.length;
+  }
+
+  hasWorld(): boolean {
+    return this.world !== null;
+  }
+
+  getWorld(): WorldData | null {
+    return this.world;
+  }
+
+  getGrid(): CellGrid | null {
+    return this.grid;
+  }
+
+  getBaseElevation(): number {
+    return this.baseElevation;
+  }
+
+  getStats(): CellWorldStats {
+    return this.stats;
+  }
+
+  setVisible(visible: boolean): void {
+    this.visible = visible;
+    this.group.visible = visible;
+    this.vegetation.setVisible(visible);
+    this.farForest.setVisible(visible);
+  }
+
+  setFarTreesMaxRadius(radiusM: number): void {
+    this.farForest.setMaxRadius(radiusM);
+  }
+
+  setQualityScale(densityScale: number, radiusScale: number): void {
+    this.farForest.setQualityScale(densityScale, radiusScale);
+  }
+
+  setReliefScale(scale: number): void {
+    if (!this.world || Math.abs(scale - this.reliefScale) < 0.01) return;
+    const prev = this.world;
+    this.loadWorld(prev, scale);
+    this.setVisible(this.visible);
+  }
+
+  heightAt(wx: number, wz: number): number | null {
+    if (!this.world) return null;
+    return sampleWorldHeight(this.world, wx, wz, this.reliefScale);
+  }
+
+  normalAt(wx: number, wz: number): { nx: number; ny: number; nz: number } {
+    if (!this.world) return { nx: 0, ny: 1, nz: 0 };
+    return sampleWorldNormal(this.world, wx, wz, this.reliefScale);
+  }
+
+  clampPlayerToBorder(wx: number, wz: number): { x: number; z: number; clamped: boolean } {
+    if (!this.world) return { x: wx, z: wz, clamped: false };
+    return clampToWorldBorder(wx, wz, this.world.worldBounds, this.cfg.borderWallMarginM);
+  }
+
+  /**
+   * Updates frustum culling, cell LOD meshes, hi-res imagery radius, and
+   * instanced vegetation batches around the player.
+   */
+  update(playerX: number, playerZ: number, camera: THREE.PerspectiveCamera): CellWorldStats {
+    if (!this.world || !this.grid || !this.visible) {
+      return this.stats;
+    }
+
+    camera.updateMatrixWorld();
+    this._projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    this._frustum.setFromProjectionMatrix(this._projScreen);
+
+    let visibleCells = 0;
+    let lod0Cells = 0;
+    let lod1Cells = 0;
+    let lod2Cells = 0;
+    let hiResCells = 0;
+    let terrainTris = 0;
+    let terrainCalls = 0;
+    const buildBudgetPerFrame = 10;
+    let builtThisFrame = 0;
+
+    for (let i = 0; i < this.cells.length; i++) {
+      const rt = this.cells[i];
+      const spec = rt.spec;
+      const distM = Math.hypot(spec.centerX - playerX, spec.centerZ - playerZ);
+      const nextLod = chooseCellLod(distM, rt.lod, this.cfg);
+
+      if (nextLod === null) {
+        if (rt.mesh) rt.mesh.visible = false;
+        if (rt.hiResActive) this.releaseHiRes(rt);
+        rt.lod = null;
+        continue;
+      }
+
+      const inFrustum = this._frustum.intersectsSphere(rt.sphere);
+      if (!inFrustum) {
+        if (rt.mesh) rt.mesh.visible = false;
+        if (rt.hiResActive && distM > this.cfg.hiResRadiusM + 260) {
+          this.releaseHiRes(rt);
+        }
+        continue;
+      }
+
+      // Hi-res imagery strictly inside player radius
+      const wantHiRes = distM <= this.cfg.hiResRadiusM;
+      const needSwapGeo = rt.lod !== nextLod || rt.hiResActive !== wantHiRes;
+      if ((!rt.mesh || needSwapGeo) && builtThisFrame < buildBudgetPerFrame) {
+        this.ensureCellMesh(rt, nextLod, wantHiRes);
+        builtThisFrame++;
+      } else if (rt.mesh && !wantHiRes && rt.hiResActive) {
+        this.releaseHiRes(rt);
+        this.ensureCellMesh(rt, nextLod, false);
+      }
+
+      if (!rt.mesh) continue;
+      rt.mesh.visible = true;
+      visibleCells++;
+      if (rt.lod === 0) lod0Cells++;
+      else if (rt.lod === 1) lod1Cells++;
+      else lod2Cells++;
+      if (rt.hiResActive) hiResCells++;
+
+      const idxAttr = rt.mesh.geometry.getIndex();
+      if (idxAttr) terrainTris += idxAttr.count / 3;
+      terrainCalls++;
+    }
+
+    const veg = this.vegetation.update(
+      playerX,
+      playerZ,
+      this.cfg.vegNearRadiusM,
+      this.cfg.vegMidRadiusM,
+      2.0,
+    );
+    const far = this.farForest.update(playerX, playerZ);
+
+    const borderFadeFactor = computeBorderFogFade(
+      playerX,
+      playerZ,
+      this.world.worldBounds,
+      this.cfg.borderFogFadeM,
+    );
+
+    this.stats = {
+      totalCells: this.cells.length,
+      visibleCells,
+      lod0Cells,
+      lod1Cells,
+      lod2Cells,
+      hiResCells,
+      vegCells: veg.cells,
+      vegInstances: veg.instances,
+      farVegInstances: far.instances,
+      triangles: Math.round(terrainTris + veg.triangles + far.triangles),
+      drawCalls: terrainCalls + veg.drawCalls + far.drawCalls,
+      borderFadeFactor,
+    };
+    return this.stats;
+  }
+
+  private ensureCellMesh(rt: CellRuntime, lod: CellLod, wantHiRes: boolean): void {
+    const world = this.world!;
+    const tile = world.tiles[rt.spec.tileIndex];
+    const tRes = this.tileRes[rt.spec.tileIndex];
+    const segs = this.cfg.segments[lod];
+    const geoKey = `${lod}:${wantHiRes ? 1 : 0}`;
+    let geo = rt.geoCache.get(geoKey);
+    if (!geo) {
+      geo = buildCellGeometry(world, rt.spec, segs, this.reliefScale, wantHiRes);
+      rt.geoCache.set(geoKey, geo);
+    }
+
+    if (wantHiRes && !rt.hiResActive) {
+      rt.hiResTex = makeCellHiResTexture(tile, rt.spec);
+      rt.hiResMat = createTerrainMaterial(
+        rt.hiResTex,
+        this.tex.grimeOverlay,
+        this.tex.cliff,
+        this.shared,
+        tRes.forestTex,
+        this.tex.forestCanopy,
+        this.tex.forestFloor,
+        tRes.waterBedTex,
+        null,
+        this.groundDetail,
+      );
+      rt.hiResActive = true;
+    } else if (!wantHiRes && rt.hiResActive) {
+      this.releaseHiRes(rt);
+    }
+
+    const mat = rt.hiResActive && rt.hiResMat ? rt.hiResMat : tRes.material;
+    if (!rt.mesh) {
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(rt.spec.centerX, 0, rt.spec.centerZ);
+      m.frustumCulled = false; // We already frustum-cull via CellRuntime.sphere
+      this.group.add(m);
+      rt.mesh = m;
+    } else {
+      rt.mesh.geometry = geo;
+      rt.mesh.material = mat;
+    }
+    rt.lod = lod;
+  }
+
+  private releaseHiRes(rt: CellRuntime): void {
+    if (rt.hiResMat) {
+      rt.hiResMat.dispose();
+      rt.hiResMat = null;
+    }
+    if (rt.hiResTex) {
+      rt.hiResTex.dispose();
+      rt.hiResTex = null;
+    }
+    rt.hiResActive = false;
+  }
+
+  private clearWorld(): void {
+    for (const rt of this.cells) {
+      if (rt.mesh) {
+        this.group.remove(rt.mesh);
+        rt.mesh = null;
+      }
+      this.releaseHiRes(rt);
+      for (const g of rt.geoCache.values()) g.dispose();
+      rt.geoCache.clear();
+    }
+    this.cells = [];
+    for (const tr of this.tileRes) {
+      tr.material.dispose();
+      tr.tileTex.dispose();
+      tr.forestTex.dispose();
+      tr.waterBedTex.dispose();
+    }
+    this.tileRes = [];
+    if (this.borderVoid) {
+      this.group.remove(this.borderVoid);
+      const mats = new Set<THREE.Material>();
+      this.borderVoid.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          const m = obj as THREE.Mesh;
+          m.geometry.dispose();
+          if (m.material instanceof THREE.Material) mats.add(m.material);
+        }
+      });
+      mats.forEach((m) => m.dispose());
+      this.borderVoid = null;
+    }
+    this.world = null;
+    this.grid = null;
+  }
+
+  dispose(): void {
+    this.clearWorld();
+    this.vegetation.dispose();
+    this.farForest.dispose();
+    this.groundDetail.dispose();
+    this.scene.remove(this.group);
+  }
+}

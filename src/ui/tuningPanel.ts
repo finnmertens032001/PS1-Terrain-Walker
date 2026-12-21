@@ -15,6 +15,9 @@ export interface TuningCallbacks {
   onChange: () => void;
   onNaturalizeChange?: () => void;
   onForestChange?: () => void;
+  initialFarTreesRadiusM?: number;
+  maxFarTreesRadiusM?: number;
+  onFarTreesRadiusChange?: (radiusM: number) => void;
   onTimeJump: (hour: number) => void;
   onCloudCoverage: (cov: number) => void;
   getTimeHour: () => number;
@@ -205,6 +208,15 @@ export class TuningPanel {
         cb.onForestChange?.();
       }, (v) => `${(v / 1000).toFixed(0)}k`),
     );
+    if (cb.onFarTreesRadiusChange) {
+      const farMax = cb.maxFarTreesRadiusM ?? 2950;
+      const farInit = cb.initialFarTreesRadiusM ?? farMax;
+      list.appendChild(
+        this.makeSlider('Far trees', 0, farMax, 50, farInit, (v) => {
+          cb.onFarTreesRadiusChange?.(v);
+        }, (v) => (Math.round(v) === 0 ? 'OFF' : `${Math.round(v)}m`)),
+      );
+    }
 
     this.root.appendChild(list);
 

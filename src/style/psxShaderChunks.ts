@@ -21,6 +21,7 @@ export interface PsxSharedUniforms {
   uTreeLineM: THREE.IUniform<number>;
   uBaseElevation: THREE.IUniform<number>;
   uForestMidRadiusM: THREE.IUniform<number>;
+  uDebugView: THREE.IUniform<number>;
 }
 
 export function createPsxSharedUniforms(
@@ -48,6 +49,7 @@ export function createPsxSharedUniforms(
     uTreeLineM: { value: 1800 },
     uBaseElevation: { value: 0 },
     uForestMidRadiusM: { value: 700 },
+    uDebugView: { value: 0.0 },
   };
 }
 

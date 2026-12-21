@@ -41,6 +41,7 @@ export class HudOverlay {
   private readonly collapseBtn: HTMLButtonElement;
   private readonly coordInput: HTMLInputElement;
   private readonly statusEl: HTMLElement;
+  private readonly debugViewEl: HTMLElement;
   private readonly perfEl: HTMLElement;
   private readonly clockTimeEl: HTMLElement;
   private readonly clockDateEl: HTMLElement;
@@ -261,9 +262,12 @@ export class HudOverlay {
     metaRow.className = 'flex w-full flex-wrap items-center justify-between gap-2 border-t border-[#3b362b] pt-1 text-[10px] text-[#9b9380]';
     this.statusEl = document.createElement('span');
     this.statusEl.textContent = 'Ready';
+    this.debugViewEl = document.createElement('span');
+    this.debugViewEl.className = 'font-mono text-[10px] text-[#9b9380]';
+    this.debugViewEl.textContent = 'VIEW[B]: 0 Normal';
     const attrEl = document.createElement('span');
     attrEl.textContent = ESRI_ATTRIBUTION;
-    metaRow.append(this.statusEl, attrEl);
+    metaRow.append(this.statusEl, this.debugViewEl, attrEl);
 
     this.bottomDock.append(btnRow, sliderRow, metaRow);
     bottomWrap.appendChild(this.bottomDock);
@@ -319,6 +323,10 @@ export class HudOverlay {
     this.errorEl.classList.toggle('hidden', !msg);
   }
   setStatus(text: string): void { this.statusEl.textContent = text; }
+  setDebugViewLabel(mode: number, label: string): void {
+    this.debugViewEl.textContent = `VIEW[B]: ${mode} ${label}`;
+    this.debugViewEl.classList.toggle('text-[#e8be78]', mode !== 0);
+  }
   setModeLabel(isTerrain: boolean): void { this.modeBtn.textContent = isTerrain ? 'Mode: Terrain [M]' : 'Mode: Diorama [M]'; }
   setSnapLabel(on: boolean): void {
     this.snapBtn.textContent = on ? 'Snap: ON [V]' : 'Snap: OFF [V]';

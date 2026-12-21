@@ -24,6 +24,12 @@ import { stepPlayer, type ForestCollisionEnv, type PlayerState } from './player/
 import { HudOverlay } from './ui/hud';
 import { TileDebugOverlay } from './ui/debugTiles';
 import { TuningPanel, type TuningState } from './ui/tuningPanel';
+import { loadOrBakeWorld } from './worldCache/worldCache';
+import { CellWorldManager } from './worldCells/cellWorldManager';
+import { DEFAULT_CELL_LOD_CONFIG } from './worldCells/types';
+import { PreviewScreen } from './previewScreen/previewScreen';
+import type { PickedSpawn } from './previewScreen/dioramaBuilder';
+import type { WorldData } from './worldBake/types';
 
 const isSoftwareGl = (() => {
   const gl = document.createElement('canvas').getContext('webgl2');
@@ -101,7 +107,10 @@ const qualityGuard = new QualityGuard(
 );
 
 const params = new URLSearchParams(window.location.search);
+const legacyMode = params.get('mode') === 'legacy';
 let mode: 'terrain' | 'diorama' = params.get('scene') === 'diorama' ? 'diorama' : 'terrain';
+let boundedActive = false;
+let bakeAbort: AbortController | null = null;
 let fpsVisible = true;
 let startupGuardUntilMs = performance.now() + 10_000;
 let lastChunkEventMs = 0;
@@ -109,6 +118,23 @@ const tuningState: TuningState = { ambientScale: 1.0, sunScale: 1.0, cloudCovera
 let origin = createWorldOrigin(CONFIG.DEFAULT_LAT, CONFIG.DEFAULT_LON, CONFIG.CHUNK_ZOOM);
 const player: PlayerState = { x: 0, y: 1200, z: 0, vy: 0, grounded: false, waitingForTerrain: true, slopeDeg: 0 };
 const _playerVec = new THREE.Vector3();
+
+const cellWorld = new CellWorldManager(
+  scene,
+  {
+    grimeOverlay: tex.ground.grimeOverlay,
+    cliff: tex.cliff,
+    forestCanopy: tex.ground.forestCanopy,
+    forestFloor: tex.ground.forestFloor,
+    foliage: tex.foliage,
+    bark: tex.bark,
+  },
+  sharedUniforms,
+);
+const preview = new PreviewScreen(document.body, lowRes.width / lowRes.height, {
+  onLoadCoords: (lat, lon, forceRebake) => startBoundedWorld(lat, lon, forceRebake),
+  onEnterWorld: (bakedWorld, spawn) => enterBoundedWorld(bakedWorld, spawn),
+});
 
 const SHADOW_ORDER: ShadowMode[] = ['OFF', 'BLOB', 'REAL'];
 const tileDebug = new TileDebugOverlay(hudRoot);
@@ -179,7 +205,8 @@ const hud = new HudOverlay(hudRoot, {
   onReliefChange: (scale) => {
     CONFIG.ENABLE_RELIEF_BOOST = scale > 1.01;
     CONFIG.RELIEF_BOOST_SCALE = scale;
-    chunkManager.rebuildAllMeshes();
+    if (boundedActive) cellWorld.setReliefScale(scale);
+    else chunkManager.rebuildAllMeshes();
   },
   onAudioToggle: () => toggleAudio(),
   onAudioVolume: (v) => { CONFIG.AUDIO_VOLUME = v; audio.setVolume(v); },
@@ -203,6 +230,9 @@ const tuning = new TuningPanel(hudRoot, CONFIG, tuningState, {
     sharedUniforms.uForestMidRadiusM.value = CONFIG.FOREST_MID_RADIUS_M;
     world.applyForestConfig();
   },
+  initialFarTreesRadiusM: DEFAULT_CELL_LOD_CONFIG.maxDrawM,
+  maxFarTreesRadiusM: DEFAULT_CELL_LOD_CONFIG.maxDrawM,
+  onFarTreesRadiusChange: (radiusM) => cellWorld.setFarTreesMaxRadius(radiusM),
   onTimeJump: (h) => world.clock.setTime(h),
   onCloudCoverage: (cov) => world.weather.setCoverageOverride(cov),
   getTimeHour: () => world.clock.getState().hour,
@@ -231,19 +261,21 @@ chunkManager.onChunkTextureUpdated((info) => {
 function setMode(next: 'terrain' | 'diorama'): void {
   mode = next;
   const isTerrain = mode === 'terrain';
-  chunkManager.setVisible(isTerrain);
+  chunkManager.setVisible(isTerrain && !boundedActive);
+  cellWorld.setVisible(isTerrain && boundedActive);
   world.setTerrainMode(isTerrain);
   testScene.setVisible(!isTerrain);
   hud.setModeLabel(isTerrain);
   if (isTerrain) {
     const sp = latLonToWorld(origin.lat, origin.lon, origin);
+    const activeH = boundedActive ? cellWorld.heightAt(sp.x, sp.z) : sampler.heightAt(sp.x, sp.z);
     player.x = sp.x;
     player.z = sp.z;
-    player.waitingForTerrain = sampler.heightAt(sp.x, sp.z) === null;
-    if (!player.waitingForTerrain) player.y = (sampler.heightAt(sp.x, sp.z) ?? 0) + CONFIG.PLAYER_EYE_HEIGHT_M;
+    player.waitingForTerrain = activeH === null;
+    if (!player.waitingForTerrain) player.y = (activeH ?? 0) + CONFIG.PLAYER_EYE_HEIGHT_M;
     controls.pitch = -0.05;
     controls.yaw = 0.4;
-    chunkManager.update(player.x, player.z);
+    if (!boundedActive) chunkManager.update(player.x, player.z);
   } else {
     player.x = 0.8;
     player.y = CONFIG.PLAYER_EYE_HEIGHT_M + 0.1;
@@ -260,10 +292,73 @@ function setMode(next: 'terrain' | 'diorama'): void {
   document.body.dataset.mode = mode;
 }
 
+function startBoundedWorld(lat: number, lon: number, forceRebake: boolean): void {
+  bakeAbort?.abort();
+  bakeAbort = new AbortController();
+  const signal = bakeAbort.signal;
+  if (document.pointerLockElement) document.exitPointerLock?.();
+  boundedActive = false;
+  chunkManager.setVisible(false);
+  cellWorld.setVisible(false);
+  world.setTerrainMode(false);
+  testScene.setVisible(false);
+  preview.showLoading(lat, lon);
+  hud.setCoordInputValue(`${lat.toFixed(6)}, ${lon.toFixed(6)}`);
+
+  void loadOrBakeWorld({
+    lat,
+    lon,
+    gridSize: 5,
+    zoom: CONFIG.CHUNK_ZOOM,
+    forceRebake,
+    config: CONFIG,
+    signal,
+    onProgress: (p) => preview.setProgress(p),
+  })
+    .then(({ world: bakedWorld, fromCache }) => {
+      if (signal.aborted || disposed) return;
+      preview.showWorld(bakedWorld, fromCache);
+    })
+    .catch((err) => {
+      if (signal.aborted || disposed) return;
+      hud.setError(`Bake failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+}
+
+function enterBoundedWorld(bakedWorld: WorldData, spawn: PickedSpawn): void {
+  origin = bakedWorld.origin;
+  boundedActive = true;
+  mode = 'terrain';
+  world.resetForOrigin();
+  chunkManager.setVisible(false);
+  testScene.setVisible(false);
+  cellWorld.loadWorld(bakedWorld, CONFIG.ENABLE_RELIEF_BOOST ? CONFIG.RELIEF_BOOST_SCALE : 1);
+  cellWorld.setVisible(true);
+  world.setTerrainMode(true);
+  preview.hide();
+  player.x = spawn.wx;
+  player.z = spawn.wz;
+  player.y = (cellWorld.heightAt(spawn.wx, spawn.wz) ?? spawn.wy) + CONFIG.PLAYER_EYE_HEIGHT_M;
+  player.vy = 0;
+  player.grounded = true;
+  player.waitingForTerrain = false;
+  controls.pitch = -0.05;
+  controls.yaw = 0.4;
+  hud.setWaiting(false);
+  hud.setModeLabel(true);
+  hud.setCoordInputValue(`${spawn.lat.toFixed(6)}, ${spawn.lon.toFixed(6)}`);
+  document.body.dataset.mode = 'terrain';
+}
+
 function loadLocation(raw: string): void {
   const parsed = parseCoordinates(raw);
   if (!parsed) { hud.setError('Invalid coordinates'); return; }
   hud.setError(null);
+  if (!legacyMode) {
+    startBoundedWorld(parsed.lat, parsed.lon, false);
+    return;
+  }
+  boundedActive = false;
   startupGuardUntilMs = performance.now() + 10_000;
   lastChunkEventMs = performance.now();
   perfTracker?.reset();
@@ -314,10 +409,31 @@ controls.onToggle('debug', () => hud.setDebugActive(tileDebug.toggle()));
 controls.onToggle('mode', () => setMode(mode === 'terrain' ? 'diorama' : 'terrain'));
 controls.onToggle('hud', () => hud.toggleCollapsed());
 
+const DEBUG_VIEW_LABELS = [
+  'Normal',
+  'Raw Tile',
+  'No Far Canopy',
+  'No Ground Detail',
+  'Forest Density',
+] as const;
+let debugViewMode = 0;
+function cycleDebugView(): void {
+  debugViewMode = (debugViewMode + 1) % DEBUG_VIEW_LABELS.length;
+  sharedUniforms.uDebugView.value = debugViewMode;
+  hud.setDebugViewLabel(debugViewMode, DEBUG_VIEW_LABELS[debugViewMode]);
+}
+window.addEventListener('keydown', (e) => {
+  if (e.code !== 'KeyB' || e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+  const tag = (e.target as HTMLElement | null)?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  cycleDebugView();
+});
+
 function handleResize(): void {
   renderer.setSize(Math.max(1, window.innerWidth), Math.max(1, window.innerHeight), true);
   camera.aspect = lowRes.width / lowRes.height;
   camera.updateProjectionMatrix();
+  preview.setAspect(lowRes.width / lowRes.height);
 }
 window.addEventListener('resize', handleResize);
 handleResize();
@@ -337,8 +453,13 @@ hud.setBuildings3dLabel(CONFIG.ENABLE_OSM_BUILDINGS_3D);
 hud.setBobLabel(CONFIG.ENABLE_HEAD_BOB);
 hud.setAudioLabel(CONFIG.ENABLE_AUDIO);
 hud.setAutoQualityLabel(CONFIG.ENABLE_AUTO_QUALITY);
-if (mode === 'terrain') chunkManager.setOrigin(origin);
-setMode(mode);
+hud.setDebugViewLabel(debugViewMode, DEBUG_VIEW_LABELS[debugViewMode]);
+if (legacyMode || mode === 'diorama') {
+  if (mode === 'terrain') chunkManager.setOrigin(origin);
+  setMode(mode);
+} else {
+  startBoundedWorld(CONFIG.DEFAULT_LAT, CONFIG.DEFAULT_LON, false);
+}
 
 let rafId = 0;
 let disposed = false;
@@ -365,9 +486,19 @@ function afterDraw(cb: () => void): void {
 
 const _forestFogTint = new THREE.Color(0x1f2d21);
 const _forestEnv: ForestCollisionEnv = {
-  collectTrunks: (px, pz, rad, out) => world.vegetation.collectNearbyTrunks(px, pz, rad, out),
-  shrubDensityAt: (px, pz) => world.vegetation.sampleForestAt(px, pz)?.shrubDensity ?? 0,
+  collectTrunks: (px, pz, rad, out) =>
+    boundedActive
+      ? cellWorld.vegetation.collectNearbyTrunks(px, pz, rad, out)
+      : world.vegetation.collectNearbyTrunks(px, pz, rad, out),
+  shrubDensityAt: (px, pz) =>
+    boundedActive
+      ? (cellWorld.vegetation.sampleForestAt(px, pz)?.shrubDensity ?? 0)
+      : (world.vegetation.sampleForestAt(px, pz)?.shrubDensity ?? 0),
 };
+const _boundedSampler = {
+  heightAt: (wx: number, wz: number) => cellWorld.heightAt(wx, wz),
+  normalAt: (wx: number, wz: number) => cellWorld.normalAt(wx, wz),
+} as unknown as HeightSampler;
 
 function tick(): void {
   if (disposed) return;
@@ -378,17 +509,33 @@ function tick(): void {
   elapsed += dt;
   smoothedFps = smoothedFps * 0.9 + (1 / dt) * 0.1;
 
+  if (preview.isActive) {
+    preview.render(renderer, lowRes, post, elapsed);
+    if (isSoftwareGl) afterDraw(tick);
+    else rafId = requestAnimationFrame(tick);
+    return;
+  }
+
+  let borderFade = 0;
   if (mode === 'terrain') {
-    stepPlayer(player, controls, sampler, CONFIG, dt, undefined, _forestEnv);
-    chunkManager.update(player.x, player.z);
-    chunkManager.pumpRebuilds(2, 4.0);
-    chunkManager.pumpRestyles(1, 8.0);
-    hud.setWaiting(player.waitingForTerrain);
-    if (perfTracker) {
-      perfTracker.recordFrame(rawFrameMs);
-      const cs = chunkManager.stats;
-      if (cs.loadedChunks > 0 && cs.pendingChunks === 0 && !chunkManager.isWorkPending()) {
-        perfTracker.finishIfPending();
+    if (boundedActive) {
+      stepPlayer(player, controls, _boundedSampler, CONFIG, dt, undefined, _forestEnv);
+      const cl = cellWorld.clampPlayerToBorder(player.x, player.z);
+      player.x = cl.x;
+      player.z = cl.z;
+      hud.setWaiting(false);
+    } else {
+      stepPlayer(player, controls, sampler, CONFIG, dt, undefined, _forestEnv);
+      chunkManager.update(player.x, player.z);
+      chunkManager.pumpRebuilds(2, 4.0);
+      chunkManager.pumpRestyles(1, 8.0);
+      hud.setWaiting(player.waitingForTerrain);
+      if (perfTracker) {
+        perfTracker.recordFrame(rawFrameMs);
+        const cs = chunkManager.stats;
+        if (cs.loadedChunks > 0 && cs.pendingChunks === 0 && !chunkManager.isWorkPending()) {
+          perfTracker.finishIfPending();
+        }
       }
     }
   } else {
@@ -401,9 +548,13 @@ function tick(): void {
   camera.rotation.y = controls.yaw;
   camera.rotation.x = controls.pitch;
 
+  if (boundedActive && mode === 'terrain') {
+    borderFade = cellWorld.update(player.x, player.z, camera).borderFadeFactor;
+  }
+
   sharedUniforms.uCameraPos.value.copy(_playerVec);
   sharedUniforms.uTreeLineM.value = CONFIG.TREE_LINE_M;
-  sharedUniforms.uBaseElevation.value = chunkManager.getBaseElevation();
+  sharedUniforms.uBaseElevation.value = boundedActive ? cellWorld.getBaseElevation() : chunkManager.getBaseElevation();
   sharedUniforms.uForestMidRadiusM.value = CONFIG.FOREST_MID_RADIUS_M;
 
   const wf = world.updateFrame(dt, elapsed, camera, _playerVec, origin, mode === 'terrain');
@@ -411,7 +562,10 @@ function tick(): void {
   const fogScale = Math.max(0.25, CONFIG.FOG_DENSITY);
 
   // Deep forest interior atmosphere: dim light & closer cozy forest haze under thick canopy
-  const groundAtPlayer = mode === 'terrain' ? sampler.heightAt(player.x, player.z) : null;
+  const groundAtPlayer =
+    mode === 'terrain'
+      ? (boundedActive ? cellWorld.heightAt(player.x, player.z) : sampler.heightAt(player.x, player.z))
+      : null;
   const canopyHeightFade =
     groundAtPlayer !== null ? clamp(1 - (player.y - groundAtPlayer - 10) / 22, 0, 1) : 0;
   const canopyDim =
@@ -420,10 +574,10 @@ function tick(): void {
       : 0;
 
   fog.color.setHex(pal.fog).lerp(_forestFogTint, canopyDim * 0.42 * (1 - wf.celestial.nightFactor * 0.6));
-  const baseFogNear = (mode === 'terrain' ? CONFIG.FOG_START_M : 14) / fogScale;
-  const baseFogFar = (mode === 'terrain' ? CONFIG.FOG_END_M : 68) / fogScale;
-  fog.near = baseFogNear * (1 - canopyDim * 0.72);
-  fog.far = baseFogFar * (1 - canopyDim * 0.48);
+  const baseFogNear = (mode === 'terrain' ? (boundedActive ? 520 : CONFIG.FOG_START_M) : 14) / fogScale;
+  const baseFogFar = (mode === 'terrain' ? (boundedActive ? 2900 : CONFIG.FOG_END_M) : 68) / fogScale;
+  fog.near = baseFogNear * (1 - canopyDim * 0.72) * (1 - borderFade * 0.75);
+  fog.far = baseFogFar * (1 - canopyDim * 0.48) * (1 - borderFade * 0.72);
   (scene.background as THREE.Color).copy(fog.color);
   hemi.color.setHex(pal.ambientSky);
   hemi.groundColor.setHex(pal.ambientGround);
@@ -465,6 +619,7 @@ function tick(): void {
     world.sky.setCloudDetailLevel(qChanged.cloudDetailLevel);
     world.setWaterQuality(qChanged.waterQuality);
     world.vegetation.setQualityScale(qChanged.forestDensityScale, qChanged.forestRadiusScale);
+    cellWorld.setQualityScale(qChanged.forestDensityScale, qChanged.forestRadiusScale);
     lightPool.configureShadows(CONFIG, isSoftwareGl);
     hud.setShadowModeLabel(CONFIG.SHADOW_MODE);
     const nw = Math.round(CONFIG.INTERNAL_W * qChanged.resScale);
@@ -492,7 +647,12 @@ function tick(): void {
     const fmtK = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
     const forestTag =
       mode === 'terrain'
-        ? `tr:${fmtK(vc.nearTrees)}/${fmtK(vc.midClumps)} wt:${fmtK(world.water.getTriangleCount())}`
+        ? (boundedActive
+          ? (() => {
+              const cs = cellWorld.getStats();
+              return `cells:${cs.visibleCells} hi:${cs.hiResCells} tr:${fmtK(cs.vegInstances)} far:${fmtK(cs.farVegInstances)}`;
+            })()
+          : `tr:${fmtK(vc.nearTrees)}/${fmtK(vc.midClumps)} wt:${fmtK(world.water.getTriangleCount())}`)
         : undefined;
     hud.setPerf(
       smoothedFps, sceneTris, sceneCalls, `${lowRes.width}x${lowRes.height}`,
@@ -502,13 +662,20 @@ function tick(): void {
     tuning.syncReadouts();
     if (mode === 'terrain') {
       const ll = worldToLatLon(player.x, player.z, origin);
-      const cs = chunkManager.stats;
-      hud.setStatus(
-        `${ll.lat.toFixed(5)}, ${ll.lon.toFixed(5)} · ${player.y.toFixed(0)}m · ${cs.loadedChunks} chunks (${cs.pendingChunks} loading)${controls.flyMode ? ' · FLY' : ''}${cs.fallbackUsed ? ' · fallback' : ''}`,
-      );
+      if (boundedActive) {
+        const bs = cellWorld.getStats();
+        hud.setStatus(
+          `${ll.lat.toFixed(5)}, ${ll.lon.toFixed(5)} · ${player.y.toFixed(0)}m · ${bs.visibleCells}/${bs.totalCells} cells (L0:${bs.lod0Cells} L1:${bs.lod1Cells} L2:${bs.lod2Cells})${bs.borderFadeFactor > 0.05 ? ' · BORDER' : ''}${controls.flyMode ? ' · FLY' : ''}`,
+        );
+      } else {
+        const cs = chunkManager.stats;
+        hud.setStatus(
+          `${ll.lat.toFixed(5)}, ${ll.lon.toFixed(5)} · ${player.y.toFixed(0)}m · ${cs.loadedChunks} chunks (${cs.pendingChunks} loading)${controls.flyMode ? ' · FLY' : ''}${cs.fallbackUsed ? ' · fallback' : ''}`,
+        );
+      }
     }
     document.body.dataset.waiting = player.waitingForTerrain ? '1' : '0';
-    document.body.dataset.chunks = String(chunkManager.stats.loadedChunks);
+    document.body.dataset.chunks = String(boundedActive ? cellWorld.getStats().visibleCells : chunkManager.stats.loadedChunks);
     document.body.dataset.time = wf.clock.formattedTime;
   }
 
@@ -526,7 +693,9 @@ window.addEventListener('beforeunload', () => {
   window.removeEventListener('resize', handleResize);
   window.removeEventListener('pointerdown', unlockAudio);
   window.removeEventListener('keydown', unlockAudio);
+  bakeAbort?.abort();
   controls.dispose(); world.dispose(); lightPool.dispose(); chunkManager.dispose();
+  cellWorld.dispose(); preview.dispose();
   testScene.dispose(); audio.dispose(); tuning.dispose(); tex.dispose();
   lowRes.dispose(); post.dispose(); hud.dispose(); tileDebug.dispose();
   renderer.dispose();
