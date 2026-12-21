@@ -10,11 +10,17 @@ import {
   computeForestField,
   FOREST_FIELD_SIZE,
   generateCellInstances,
+  generateGroundCoverInstances,
+  resolveTreeRenderSpecies,
   sampleForestFieldUV,
+  SPECIES_BIRCH,
   SPECIES_BROADLEAF,
   SPECIES_CONIFER,
   SPECIES_DWARF_PINE,
   SPECIES_NONE,
+  SPECIES_OAK,
+  SPECIES_SCOTS_PINE,
+  SPECIES_TALL_PINE,
   type ForestField,
   type ForestSample,
 } from '../world/forestField';
@@ -272,6 +278,64 @@ describe('generateCellInstances', () => {
     expect(mid.every((m) => !m.isUndergrowth && m.trunkRadiusM === 0)).toBe(true);
     expect(mid.length).toBeGreaterThan(40);
     expect(mid.length).toBeLessThan(120);
+  });
+
+  it('diversifies conifer and broadleaf groves into spruce, scots pine, tall pine, oak, and birch', () => {
+    const coniferKinds = new Set<number>();
+    const broadKinds = new Set<number>();
+    for (let i = 0; i < 64; i++) {
+      const wx = i * 27.5;
+      const wz = (i % 7) * 33.1;
+      const roll = ((i * 37) % 100) / 100;
+      coniferKinds.add(resolveTreeRenderSpecies(wx, wz, SPECIES_CONIFER, roll));
+      broadKinds.add(resolveTreeRenderSpecies(wx, wz, SPECIES_BROADLEAF, roll));
+    }
+    expect(coniferKinds.has(SPECIES_CONIFER)).toBe(true);
+    expect(coniferKinds.has(SPECIES_SCOTS_PINE)).toBe(true);
+    expect(coniferKinds.has(SPECIES_TALL_PINE)).toBe(true);
+    expect(broadKinds.has(SPECIES_BROADLEAF)).toBe(true);
+    expect(broadKinds.has(SPECIES_OAK)).toBe(true);
+    expect(broadKinds.has(SPECIES_BIRCH)).toBe(true);
+  });
+});
+
+describe('generateGroundCoverInstances', () => {
+  it('generates deterministic, strictly bounded dense grass, ferns, and shrubs', () => {
+    const sampleMixed = (wx: number): ForestSample => ({
+      density: wx > 120 ? 0.12 : 0.86,
+      species: wx > 120 ? SPECIES_NONE : wx > 105 ? SPECIES_BROADLEAF : SPECIES_CONIFER,
+      heightM: 20,
+      shrubDensity: 0.65,
+    });
+
+    const opts = {
+      cellX: 2,
+      cellZ: 3,
+      cellSizeM: 64,
+      originX: 80,
+      originZ: 120,
+      densityScale: 1.0,
+      maxInstances: 1400,
+      sampleAt: sampleMixed,
+    };
+
+    const a = generateGroundCoverInstances(opts);
+    const b = generateGroundCoverInstances(opts);
+    expect(a).toEqual(b);
+    expect(a.length).toBeGreaterThan(600);
+
+    const kinds = new Set<string>();
+    for (const item of a) {
+      expect(item.wx).toBeGreaterThanOrEqual(80);
+      expect(item.wx).toBeLessThanOrEqual(144);
+      expect(item.wz).toBeGreaterThanOrEqual(120);
+      expect(item.wz).toBeLessThanOrEqual(184);
+      kinds.add(item.kind);
+    }
+    expect(kinds.has('fern')).toBe(true);
+    expect(kinds.has('forestGrass')).toBe(true);
+    expect(kinds.has('grassTuft') || kinds.has('tallGrass')).toBe(true);
+    expect(kinds.has('juniperBush') || kinds.has('berryBush') || kinds.has('bush')).toBe(true);
   });
 });
 

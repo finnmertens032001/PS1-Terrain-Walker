@@ -19,32 +19,29 @@ export interface PreviewScreenCallbacks {
   onLoadCoords: (lat: number, lon: number, forceRebake: boolean) => void;
   onEnterWorld: (world: WorldData, spawn: PickedSpawn) => void;
   onCancel?: () => void;
+  onStateChange?: () => void;
 }
 
-export type PreviewPhase = 'hidden' | 'loading' | 'preview';
+export type PreviewPhase = 'hidden' | 'idle' | 'loading' | 'preview';
 
 export class PreviewScreen {
   private readonly root: HTMLElement;
-  private readonly host: HTMLElement;
+  private host: HTMLElement;
   private readonly cb: PreviewScreenCallbacks;
   private readonly camera: THREE.PerspectiveCamera;
 
+  private readonly idlePanel: HTMLElement;
   private readonly loadingPanel: HTMLElement;
   private readonly progressBar: HTMLElement;
   private readonly progressText: HTMLElement;
   private readonly progressPct: HTMLElement;
-  private readonly hudOverlay: HTMLElement;
-  private readonly statsEl: HTMLElement;
-  private readonly spawnEl: HTMLElement;
-  private readonly sourceBadge: HTMLElement;
-  private readonly coordInput: HTMLInputElement;
-  private readonly errEl: HTMLElement;
-  private readonly enterBtn: HTMLButtonElement;
+  private readonly orbitHint: HTMLElement;
 
   private phase: PreviewPhase = 'hidden';
   private world: WorldData | null = null;
   private diorama: WorldDiorama | null = null;
   private spawn: PickedSpawn | null = null;
+  private fromCache = false;
 
   private yaw = 0.65;
   private pitch = 0.62;
@@ -64,122 +61,71 @@ export class PreviewScreen {
     this.updateOrbitCamera();
 
     this.root = document.createElement('div');
-    this.root.className = 'pointer-events-none fixed inset-0 z-20 hidden flex-col justify-between p-3 font-mono text-[11px] text-[#dcd4c0]';
+    this.root.className = 'pointer-events-none absolute inset-0 z-10 hidden flex-col justify-between p-2.5 font-mono text-[11px] text-[#dcd4c0]';
     host.appendChild(this.root);
 
-    // Top bar (coordinate picker + source badge)
-    const topBar = document.createElement('div');
-    topBar.className = 'flex flex-wrap items-center justify-between gap-2';
+    // Idle panel (shown before first bake for current coords)
+    this.idlePanel = document.createElement('div');
+    this.idlePanel.className = 'pointer-events-auto m-auto hidden max-w-xs border border-[#5f5848] bg-[#14120e]/92 p-3 text-center';
+    const idleTitle = document.createElement('div');
+    idleTitle.className = 'text-[11px] font-bold uppercase tracking-wider text-[#e8be78]';
+    idleTitle.textContent = '3D Terrain Preview';
+    const idleSub = document.createElement('div');
+    idleSub.className = 'mt-1 text-[10px] text-[#aba28d]';
+    idleSub.textContent = 'Enter coordinates or pick a preset, then click Generate Preview.';
+    this.idlePanel.append(idleTitle, idleSub);
 
-    const leftBox = document.createElement('div');
-    leftBox.className = 'pointer-events-auto flex flex-wrap items-center gap-1.5 border border-[#5f5848] bg-[#171511]/95 px-2.5 py-1.5';
-    const title = document.createElement('span');
-    title.className = 'mr-1 font-bold uppercase tracking-wider text-[#e8be78]';
-    title.textContent = 'RTW-PSX World';
-    this.coordInput = document.createElement('input');
-    this.coordInput.type = 'text';
-    this.coordInput.placeholder = 'Paste lat, lon from Google Maps';
-    this.coordInput.className = 'w-56 border border-[#4f483b] bg-[#0f0e0b] px-2 py-1 text-[11px] text-[#e6dec9] placeholder-[#756e5f] focus:border-[#d8a760] focus:outline-none';
-    this.coordInput.addEventListener('keydown', (e) => {
-      e.stopPropagation();
-      if (e.key === 'Enter') this.submitCoords(false);
-    });
-    const loadBtn = this.makeBtn('Bake 5x5', () => this.submitCoords(false), true);
-    const rebakeBtn = this.makeBtn('Re-bake', () => this.submitCoords(true), false);
-    this.errEl = document.createElement('span');
-    this.errEl.className = 'hidden text-[#d97862]';
-    leftBox.append(title, this.coordInput, loadBtn, rebakeBtn, this.errEl);
-
-    this.sourceBadge = document.createElement('div');
-    this.sourceBadge.className = 'border border-[#5f5848] bg-[#171511]/95 px-2.5 py-1 text-[10px] uppercase tracking-wider text-[#c7bfa8]';
-    this.sourceBadge.textContent = '5x5 z13 (~17 km)';
-    topBar.append(leftBox, this.sourceBadge);
-
-    // Loading bar panel (centered)
+    // Loading bar panel (centered inside preview window)
     this.loadingPanel = document.createElement('div');
-    this.loadingPanel.className = 'pointer-events-auto mx-auto hidden w-full max-w-md border border-[#7c6138] bg-[#14120e]/95 p-4';
+    this.loadingPanel.className = 'pointer-events-auto m-auto hidden w-[90%] max-w-sm border border-[#7c6138] bg-[#14120e]/95 p-3';
     const loadTitle = document.createElement('div');
-    loadTitle.className = 'mb-2 flex items-center justify-between text-[11px] uppercase tracking-wider text-[#e8be78]';
+    loadTitle.className = 'mb-1.5 flex items-center justify-between text-[10px] uppercase tracking-wider text-[#e8be78]';
     const loadLabel = document.createElement('span');
-    loadLabel.textContent = 'Baking bounded 5x5 world...';
+    loadLabel.textContent = 'Baking 5x5 world...';
     this.progressPct = document.createElement('span');
     this.progressPct.className = 'tabular-nums';
     this.progressPct.textContent = '0%';
     loadTitle.append(loadLabel, this.progressPct);
 
     const barTrack = document.createElement('div');
-    barTrack.className = 'h-3 w-full border border-[#5f5848] bg-[#0b0a08]';
+    barTrack.className = 'h-2.5 w-full border border-[#5f5848] bg-[#0b0a08]';
     this.progressBar = document.createElement('div');
     this.progressBar.className = 'h-full w-0 bg-[#d8a760] transition-[width] duration-150';
     barTrack.appendChild(this.progressBar);
 
     this.progressText = document.createElement('div');
-    this.progressText.className = 'mt-2 text-[10px] text-[#aba28d]';
+    this.progressText.className = 'mt-1.5 truncate text-[10px] text-[#aba28d]';
     this.progressText.textContent = 'Checking cache...';
     this.loadingPanel.append(loadTitle, barTrack, this.progressText);
 
-    // Preview stats + Enter world dock (bottom)
-    this.hudOverlay = document.createElement('div');
-    this.hudOverlay.className = 'hidden flex-col items-center gap-2';
+    // Bottom orbit hint inside preview window
+    this.orbitHint = document.createElement('div');
+    this.orbitHint.className = 'mx-auto hidden border border-[#474236] bg-[#14120e]/85 px-2 py-0.5 text-[10px] text-[#aba28d]';
+    this.orbitHint.textContent = 'Drag to orbit · Scroll to zoom · Click terrain to pick spawn';
 
-    const hint = document.createElement('div');
-    hint.className = 'border border-[#474236] bg-[#14120e]/88 px-2.5 py-0.5 text-[10px] text-[#aba28d]';
-    hint.textContent = 'Drag to orbit · Scroll to zoom · Click terrain to pick spawn point';
+    this.root.append(this.idlePanel, this.loadingPanel, this.orbitHint);
 
-    const dock = document.createElement('div');
-    dock.className = 'pointer-events-auto flex w-full max-w-2xl flex-wrap items-center justify-between gap-3 border border-[#5f5848] bg-[#171511]/95 px-3 py-2';
-
-    const statsWrap = document.createElement('div');
-    statsWrap.className = 'flex flex-col gap-0.5';
-    this.statsEl = document.createElement('div');
-    this.statsEl.className = 'text-[11px] tabular-nums text-[#e6dec9]';
-    this.spawnEl = document.createElement('div');
-    this.spawnEl.className = 'text-[10px] tabular-nums text-[#c7bfa8]';
-    statsWrap.append(this.statsEl, this.spawnEl);
-
-    const actions = document.createElement('div');
-    actions.className = 'flex items-center gap-2';
-    this.enterBtn = this.makeBtn('Enter world', () => {
-      if (this.world && this.spawn) this.cb.onEnterWorld(this.world, this.spawn);
-    }, true);
-    this.enterBtn.className += ' px-4 py-1.5 text-[11px] font-bold';
-    actions.append(this.enterBtn);
-
-    dock.append(statsWrap, actions);
-    this.hudOverlay.append(hint, dock);
-
-    this.root.append(topBar, this.loadingPanel, this.hudOverlay);
-
-    // Orbit + click-to-pick events on the canvas container
-    this.host.addEventListener('pointerdown', this.onPointerDown);
+    this.bindHostEvents(this.host);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
-    this.host.addEventListener('wheel', this.onWheel, { passive: false });
   }
 
-  private makeBtn(label: string, onClick: () => void, accent: boolean): HTMLButtonElement {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.textContent = label;
-    b.className = accent
-      ? 'cursor-pointer border border-[#a98448] bg-[#362916] px-2.5 py-1 text-[10px] uppercase tracking-wider text-[#f2cf8e] hover:bg-[#49381f]'
-      : 'cursor-pointer border border-[#544d3e] bg-[#221f19] px-2.5 py-1 text-[10px] uppercase tracking-wider text-[#d8d0be] hover:bg-[#312c22]';
-    b.addEventListener('click', (e) => {
-      e.stopPropagation();
-      onClick();
-    });
-    return b;
+  private bindHostEvents(el: HTMLElement): void {
+    el.addEventListener('pointerdown', this.onPointerDown);
+    el.addEventListener('wheel', this.onWheel, { passive: false });
   }
 
-  private submitCoords(forceRebake: boolean): void {
-    const parsed = parseCoordinates(this.coordInput.value);
-    if (!parsed) {
-      this.errEl.textContent = 'Invalid lat, lon';
-      this.errEl.classList.remove('hidden');
-      return;
-    }
-    this.errEl.classList.add('hidden');
-    this.cb.onLoadCoords(parsed.lat, parsed.lon, forceRebake);
+  private unbindHostEvents(el: HTMLElement): void {
+    el.removeEventListener('pointerdown', this.onPointerDown);
+    el.removeEventListener('wheel', this.onWheel);
+  }
+
+  setViewportHost(el: HTMLElement): void {
+    if (this.host === el) return;
+    this.unbindHostEvents(this.host);
+    this.host = el;
+    el.appendChild(this.root);
+    this.bindHostEvents(el);
   }
 
   get isActive(): boolean {
@@ -188,6 +134,18 @@ export class PreviewScreen {
 
   getPhase(): PreviewPhase {
     return this.phase;
+  }
+
+  getWorld(): WorldData | null {
+    return this.world;
+  }
+
+  getSpawn(): PickedSpawn | null {
+    return this.spawn;
+  }
+
+  isFromCache(): boolean {
+    return this.fromCache;
   }
 
   getLastRenderStats(): { tris: number; calls: number } {
@@ -199,19 +157,27 @@ export class PreviewScreen {
     this.camera.updateProjectionMatrix();
   }
 
-  showLoading(lat: number, lon: number): void {
-    this.phase = 'loading';
-    this.coordInput.value = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
-    this.errEl.classList.add('hidden');
+  showIdle(): void {
+    this.phase = 'idle';
     this.root.classList.remove('hidden');
     this.root.classList.add('flex');
+    this.idlePanel.classList.remove('hidden');
+    this.loadingPanel.classList.add('hidden');
+    this.orbitHint.classList.add('hidden');
+    this.cb.onStateChange?.();
+  }
+
+  showLoading(_lat: number, _lon: number): void {
+    this.phase = 'loading';
+    this.root.classList.remove('hidden');
+    this.root.classList.add('flex');
+    this.idlePanel.classList.add('hidden');
     this.loadingPanel.classList.remove('hidden');
-    this.hudOverlay.classList.add('hidden');
-    this.hudOverlay.classList.remove('flex');
+    this.orbitHint.classList.add('hidden');
     this.progressBar.style.width = '2%';
     this.progressPct.textContent = '0%';
     this.progressText.textContent = 'Checking IndexedDB cache...';
-    this.sourceBadge.textContent = 'LOADING...';
+    this.cb.onStateChange?.();
   }
 
   setProgress(p: BakeProgress): void {
@@ -224,6 +190,7 @@ export class PreviewScreen {
   showWorld(world: WorldData, fromCache: boolean): void {
     this.diorama?.dispose();
     this.world = world;
+    this.fromCache = fromCache;
     this.diorama = new WorldDiorama(world);
     this.spawn = this.diorama.setSpawnWorld(
       (world.worldBounds.minX + world.worldBounds.maxX) * 0.5,
@@ -233,49 +200,29 @@ export class PreviewScreen {
     this.phase = 'preview';
     this.root.classList.remove('hidden');
     this.root.classList.add('flex');
+    this.idlePanel.classList.add('hidden');
     this.loadingPanel.classList.add('hidden');
-    this.hudOverlay.classList.remove('hidden');
-    this.hudOverlay.classList.add('flex');
-
-    const st = world.stats;
-    const kmW = (world.worldBounds.widthM / 1000).toFixed(1);
-    const kmD = (world.worldBounds.depthM / 1000).toFixed(1);
-    const caveNote = world.caves
-      ? ` · ${world.caves.systems.length} caves (${world.caves.totalEntrances} openings)`
-      : '';
-    this.statsEl.textContent =
-      `Elev ${Math.round(st.minElevationM)}–${Math.round(st.maxElevationM)} m · ` +
-      `Water ${(st.waterRatio * 100).toFixed(1)}% · ` +
-      `Forest ${(st.forestRatio * 100).toFixed(1)}% · ` +
-      `${kmW}×${kmD} km${caveNote}`;
-
-    const osmNote = st.osmTilesFallback > 0
-      ? `OSM ${st.osmTilesOk}/${world.tiles.length}`
-      : `OSM ${st.osmTilesOk}/${world.tiles.length}`;
-    this.sourceBadge.textContent = fromCache
-      ? `CACHED · ${osmNote}`
-      : `BAKED · ${osmNote}`;
-    this.sourceBadge.className = fromCache
-      ? 'border border-[#6d8f52] bg-[#182113]/95 px-2.5 py-1 text-[10px] uppercase tracking-wider text-[#b9df92]'
-      : 'border border-[#7c6138] bg-[#241d12]/95 px-2.5 py-1 text-[10px] uppercase tracking-wider text-[#e8be78]';
-
-    this.updateSpawnReadout();
+    this.orbitHint.classList.remove('hidden');
     this.updateOrbitCamera();
+    this.cb.onStateChange?.();
+  }
+
+  clearWorld(): void {
+    this.diorama?.dispose();
+    this.diorama = null;
+    this.world = null;
+    this.spawn = null;
+    this.fromCache = false;
   }
 
   hide(): void {
     this.phase = 'hidden';
     this.root.classList.add('hidden');
     this.root.classList.remove('flex');
+    this.idlePanel.classList.add('hidden');
     this.loadingPanel.classList.add('hidden');
-    this.hudOverlay.classList.add('hidden');
-    this.hudOverlay.classList.remove('flex');
-  }
-
-  private updateSpawnReadout(): void {
-    if (!this.spawn) return;
-    this.spawnEl.textContent =
-      `Spawn: ${this.spawn.lat.toFixed(5)}, ${this.spawn.lon.toFixed(5)} · ${Math.round(this.spawn.wy)} m`;
+    this.orbitHint.classList.add('hidden');
+    this.cb.onStateChange?.();
   }
 
   private updateOrbitCamera(): void {
@@ -290,7 +237,7 @@ export class PreviewScreen {
   private readonly onPointerDown = (e: PointerEvent): void => {
     if (this.phase !== 'preview') return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest('button, input')) return;
+    if (target?.closest('button, input, select')) return;
     this.dragging = true;
     this.pointerMoved = false;
     this.downX = this.lastX = e.clientX;
@@ -316,14 +263,14 @@ export class PreviewScreen {
     this.dragging = false;
     if (this.phase !== 'preview' || this.pointerMoved || !this.diorama) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest('button, input')) return;
+    if (target?.closest('button, input, select')) return;
     const rect = this.host.getBoundingClientRect();
     const ndcX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
     const ndcY = -(((e.clientY - rect.top) / Math.max(1, rect.height)) * 2 - 1);
     const picked = this.diorama.pickSpawn(ndcX, ndcY, this.camera);
     if (picked) {
       this.spawn = picked;
-      this.updateSpawnReadout();
+      this.cb.onStateChange?.();
     }
   };
 
@@ -363,10 +310,9 @@ export class PreviewScreen {
   }
 
   dispose(): void {
-    this.host.removeEventListener('pointerdown', this.onPointerDown);
+    this.unbindHostEvents(this.host);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
-    this.host.removeEventListener('wheel', this.onWheel);
     this.diorama?.dispose();
     this.root.remove();
   }

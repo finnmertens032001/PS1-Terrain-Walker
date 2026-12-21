@@ -1,11 +1,11 @@
 /**
  * Distance-based 3-band PSX VegetationSystem:
  * - Pure ForestField (128x128 per chunk) drives NEAR, MID, and terrain shader FAR bands
- * - NEAR (0..FOREST_NEAR_RADIUS_M): individual crossed-card trees, 4-sided trunks, and undergrowth
+ * - NEAR (0..FOREST_NEAR_RADIUS_M): individual crossed-card trees (Spruce, Scots Pine, Tall Pine,
+ *   Dwarf Pine, Oak, Broadleaf, Birch), species-matched 4-sided trunks, and dense ground cover
+ *   (meadow grass, tall grass, forest grass, bracken ferns, woodland/berry/juniper bushes)
  * - MID (near..FOREST_MID_RADIUS_M): crossed-card multi-tree clump billboards (no trunks)
  * - Cross-fade via 4x4 Bayer screen-door dithering (zero popping)
- * - Pooled InstancedMeshes (~10 draw calls total), incremental cell build (<= 2.2ms/frame),
- *   per-cell frustum culling, nearest-trunk collision & undergrowth queries, and sparse blob casters
  */
 
 import * as THREE from 'three';
@@ -13,16 +13,21 @@ import type { AppConfig } from '../config';
 import { clamp } from '../core/math';
 import { hash2D } from '../core/noise';
 import type { HeightSampler } from '../terrain/heightSampler';
+import type { BarkTextureSet } from '../textures/bark';
 import type { FoliageTextureSet } from '../textures/foliage';
 import type { BlobCaster } from './blobShadows';
 import {
   generateCellInstances,
+  generateGroundCoverInstances,
   sampleForestFieldUV,
   SPECIES_BIRCH,
   SPECIES_BROADLEAF,
   SPECIES_CONIFER,
   SPECIES_DWARF_PINE,
   SPECIES_NONE,
+  SPECIES_OAK,
+  SPECIES_SCOTS_PINE,
+  SPECIES_TALL_PINE,
   type ForestField,
   type ForestSample,
 } from './forestField';
@@ -77,12 +82,23 @@ interface CachedCell {
   radius: number;
   // Packed 4x4 matrices per bucket
   conifers: Float32Array;
+  scotsPines: Float32Array;
+  tallPines: Float32Array;
+  oaks: Float32Array;
   broads: Float32Array;
   birches: Float32Array;
   dwarves: Float32Array;
-  trunks: Float32Array;
+  spruceTrunks: Float32Array;
+  oakTrunks: Float32Array;
+  birchTrunks: Float32Array;
+  pineTrunks: Float32Array;
   bushes: Float32Array;
+  berryBushes: Float32Array;
+  juniperBushes: Float32Array;
   ferns: Float32Array;
+  grassTufts: Float32Array;
+  tallGrass: Float32Array;
+  forestGrass: Float32Array;
   coniferClumps: Float32Array;
   broadClumps: Float32Array;
   mixedClumps: Float32Array;
@@ -150,7 +166,7 @@ function makeFoliageBandMaterial(
   map: THREE.Texture,
   u: BandUniforms,
   swayAmp: number,
-  fadeMode: 'near' | 'shrub' | 'mid' | 'trunk',
+  fadeMode: 'near' | 'shrub' | 'grass' | 'mid' | 'trunk',
 ): THREE.MeshLambertMaterial {
   const isTrunk = fadeMode === 'trunk';
   const mat = new THREE.MeshLambertMaterial({
@@ -189,7 +205,7 @@ function makeFoliageBandMaterial(
           float weight = clamp(uv.y, 0.0, 1.0);
           float phase = 0.0;
           #ifdef USE_INSTANCING
-            phase = instanceMatrix[3].x * 0.11 + instanceMatrix[3].z * 0.15;
+            phase = instanceMatrix[3].x * 0.14 + instanceMatrix[3].z * 0.18;
           #endif
           float gust = sin(uWindTime * 1.9 + phase) * 0.65 + sin(uWindTime * 3.8 + phase * 1.7) * 0.35;
           float sway = gust * weight * weight * uSwayAmp * uWindStrength;
@@ -226,10 +242,18 @@ function makeFoliageBandMaterial(
           float camD = length(vVegInstXZ - uCameraPos.xz);
           float fragD = length(vVegWorldPos.xz - uCameraPos.xz);
           float fadeVis = 1.0 - smoothstep(uNearRadius * 0.48, uNearRadius * 0.74, camD);
-          if (fragD < 0.6) fadeVis = 0.0;
+          if (fragD < 0.55) fadeVis = 0.0;
           if (fadeVis <= bayer4Threshold(gl_FragCoord.xy) + 0.02) discard;
         `
-          : `
+          : fadeMode === 'grass'
+            ? `
+          float camD = length(vVegInstXZ - uCameraPos.xz);
+          float fragD = length(vVegWorldPos.xz - uCameraPos.xz);
+          float fadeVis = 1.0 - smoothstep(uNearRadius * 0.34, uNearRadius * 0.56, camD);
+          if (fragD < 0.45) fadeVis = 0.0;
+          if (fadeVis <= bayer4Threshold(gl_FragCoord.xy) + 0.02) discard;
+        `
+            : `
           float camD = length(vVegInstXZ - uCameraPos.xz);
           float visIn = smoothstep(uNearRadius * 0.76, uNearRadius * 1.02, camD);
           float visOut = 1.0 - smoothstep(uMidRadius * 0.80, uMidRadius * 1.04, camD);
@@ -264,6 +288,10 @@ function makeDepthMat(map: THREE.Texture): THREE.MeshDepthMaterial {
     alphaTest: 0.48,
     side: THREE.DoubleSide,
   });
+}
+
+function isBarkSet(bark: BarkTextureSet | THREE.Texture): bark is BarkTextureSet {
+  return (bark as BarkTextureSet).spruce !== undefined;
 }
 
 const _m4 = new THREE.Matrix4();
@@ -304,28 +332,53 @@ export class VegetationSystem {
   private readonly trunkGeo: THREE.CylinderGeometry;
 
   private readonly coniferMat: THREE.MeshLambertMaterial;
+  private readonly scotsPineMat: THREE.MeshLambertMaterial;
+  private readonly tallPineMat: THREE.MeshLambertMaterial;
+  private readonly oakMat: THREE.MeshLambertMaterial;
   private readonly broadMat: THREE.MeshLambertMaterial;
   private readonly birchMat: THREE.MeshLambertMaterial;
   private readonly dwarfMat: THREE.MeshLambertMaterial;
-  private readonly trunkMat: THREE.MeshLambertMaterial;
+  private readonly spruceTrunkMat: THREE.MeshLambertMaterial;
+  private readonly oakTrunkMat: THREE.MeshLambertMaterial;
+  private readonly birchTrunkMat: THREE.MeshLambertMaterial;
+  private readonly pineTrunkMat: THREE.MeshLambertMaterial;
   private readonly bushMat: THREE.MeshLambertMaterial;
+  private readonly berryBushMat: THREE.MeshLambertMaterial;
+  private readonly juniperBushMat: THREE.MeshLambertMaterial;
   private readonly fernMat: THREE.MeshLambertMaterial;
+  private readonly grassTuftMat: THREE.MeshLambertMaterial;
+  private readonly tallGrassMat: THREE.MeshLambertMaterial;
+  private readonly forestGrassMat: THREE.MeshLambertMaterial;
   private readonly coniferClumpMat: THREE.MeshLambertMaterial;
   private readonly broadClumpMat: THREE.MeshLambertMaterial;
   private readonly mixedClumpMat: THREE.MeshLambertMaterial;
 
   private readonly coniferDepth: THREE.MeshDepthMaterial;
+  private readonly scotsPineDepth: THREE.MeshDepthMaterial;
+  private readonly tallPineDepth: THREE.MeshDepthMaterial;
+  private readonly oakDepth: THREE.MeshDepthMaterial;
   private readonly broadDepth: THREE.MeshDepthMaterial;
   private readonly birchDepth: THREE.MeshDepthMaterial;
   private readonly dwarfDepth: THREE.MeshDepthMaterial;
 
   private nearConifers!: PooledBucket;
+  private nearScotsPines!: PooledBucket;
+  private nearTallPines!: PooledBucket;
+  private nearOaks!: PooledBucket;
   private nearBroads!: PooledBucket;
   private nearBirches!: PooledBucket;
   private nearDwarves!: PooledBucket;
-  private nearTrunks!: PooledBucket;
+  private nearSpruceTrunks!: PooledBucket;
+  private nearOakTrunks!: PooledBucket;
+  private nearBirchTrunks!: PooledBucket;
+  private nearPineTrunks!: PooledBucket;
   private nearBushes!: PooledBucket;
+  private nearBerryBushes!: PooledBucket;
+  private nearJuniperBushes!: PooledBucket;
   private nearFerns!: PooledBucket;
+  private nearGrassTufts!: PooledBucket;
+  private nearTallGrass!: PooledBucket;
+  private nearForestGrass!: PooledBucket;
   private midConiferClumps!: PooledBucket;
   private midBroadClumps!: PooledBucket;
   private midMixedClumps!: PooledBucket;
@@ -344,7 +397,7 @@ export class VegetationSystem {
   constructor(
     scene: THREE.Scene,
     foliage: FoliageTextureSet,
-    bark: THREE.Texture,
+    bark: BarkTextureSet | THREE.Texture,
     sampler: HeightSampler,
     cfg: AppConfig,
   ) {
@@ -358,19 +411,40 @@ export class VegetationSystem {
     this.trunkGeo = new THREE.CylinderGeometry(0.4, 1.0, 1.0, 4, 1, true);
     this.trunkGeo.translate(0, 0.5, 0);
 
-    this.coniferMat = makeFoliageBandMaterial(foliage.conifer, this.uniforms, 0.032, 'near');
+    const spruceTex = isBarkSet(bark) ? bark.spruce : bark;
+    const oakTex = isBarkSet(bark) ? bark.oak : bark;
+    const birchTex = isBarkSet(bark) ? bark.birch : bark;
+    const pineTex = isBarkSet(bark) ? bark.pine : bark;
+
+    this.coniferMat = makeFoliageBandMaterial(foliage.conifer, this.uniforms, 0.030, 'near');
+    this.scotsPineMat = makeFoliageBandMaterial(foliage.scotsPine, this.uniforms, 0.032, 'near');
+    this.tallPineMat = makeFoliageBandMaterial(foliage.tallPine, this.uniforms, 0.030, 'near');
+    this.oakMat = makeFoliageBandMaterial(foliage.oak, this.uniforms, 0.032, 'near');
     this.broadMat = makeFoliageBandMaterial(foliage.broadleaf, this.uniforms, 0.036, 'near');
-    this.birchMat = makeFoliageBandMaterial(foliage.birch, this.uniforms, 0.04, 'near');
-    this.dwarfMat = makeFoliageBandMaterial(foliage.dwarfPine, this.uniforms, 0.025, 'near');
-    this.trunkMat = makeFoliageBandMaterial(bark, this.uniforms, 0.0, 'trunk');
+    this.birchMat = makeFoliageBandMaterial(foliage.birch, this.uniforms, 0.042, 'near');
+    this.dwarfMat = makeFoliageBandMaterial(foliage.dwarfPine, this.uniforms, 0.024, 'near');
+
+    this.spruceTrunkMat = makeFoliageBandMaterial(spruceTex, this.uniforms, 0.0, 'trunk');
+    this.oakTrunkMat = makeFoliageBandMaterial(oakTex, this.uniforms, 0.0, 'trunk');
+    this.birchTrunkMat = makeFoliageBandMaterial(birchTex, this.uniforms, 0.0, 'trunk');
+    this.pineTrunkMat = makeFoliageBandMaterial(pineTex, this.uniforms, 0.0, 'trunk');
+
     this.bushMat = makeFoliageBandMaterial(foliage.bush, this.uniforms, 0.04, 'shrub');
-    this.fernMat = makeFoliageBandMaterial(foliage.fern, this.uniforms, 0.045, 'shrub');
+    this.berryBushMat = makeFoliageBandMaterial(foliage.berryBush, this.uniforms, 0.04, 'shrub');
+    this.juniperBushMat = makeFoliageBandMaterial(foliage.juniperBush, this.uniforms, 0.035, 'shrub');
+    this.fernMat = makeFoliageBandMaterial(foliage.fern, this.uniforms, 0.05, 'grass');
+    this.grassTuftMat = makeFoliageBandMaterial(foliage.grassTuft, this.uniforms, 0.055, 'grass');
+    this.tallGrassMat = makeFoliageBandMaterial(foliage.tallGrass, this.uniforms, 0.072, 'grass');
+    this.forestGrassMat = makeFoliageBandMaterial(foliage.forestGrass, this.uniforms, 0.05, 'grass');
 
     this.coniferClumpMat = makeFoliageBandMaterial(foliage.coniferClump, this.uniforms, 0.015, 'mid');
     this.broadClumpMat = makeFoliageBandMaterial(foliage.broadleafClump, this.uniforms, 0.015, 'mid');
     this.mixedClumpMat = makeFoliageBandMaterial(foliage.mixedClump, this.uniforms, 0.015, 'mid');
 
     this.coniferDepth = makeDepthMat(foliage.conifer);
+    this.scotsPineDepth = makeDepthMat(foliage.scotsPine);
+    this.tallPineDepth = makeDepthMat(foliage.tallPine);
+    this.oakDepth = makeDepthMat(foliage.oak);
     this.broadDepth = makeDepthMat(foliage.broadleaf);
     this.birchDepth = makeDepthMat(foliage.birch);
     this.dwarfDepth = makeDepthMat(foliage.dwarfPine);
@@ -407,26 +481,51 @@ export class VegetationSystem {
 
   private allocatePools(): void {
     this.disposeBucket(this.nearConifers);
+    this.disposeBucket(this.nearScotsPines);
+    this.disposeBucket(this.nearTallPines);
+    this.disposeBucket(this.nearOaks);
     this.disposeBucket(this.nearBroads);
     this.disposeBucket(this.nearBirches);
     this.disposeBucket(this.nearDwarves);
-    this.disposeBucket(this.nearTrunks);
+    this.disposeBucket(this.nearSpruceTrunks);
+    this.disposeBucket(this.nearOakTrunks);
+    this.disposeBucket(this.nearBirchTrunks);
+    this.disposeBucket(this.nearPineTrunks);
     this.disposeBucket(this.nearBushes);
+    this.disposeBucket(this.nearBerryBushes);
+    this.disposeBucket(this.nearJuniperBushes);
     this.disposeBucket(this.nearFerns);
+    this.disposeBucket(this.nearGrassTufts);
+    this.disposeBucket(this.nearTallGrass);
+    this.disposeBucket(this.nearForestGrass);
     this.disposeBucket(this.midConiferClumps);
     this.disposeBucket(this.midBroadClumps);
     this.disposeBucket(this.midMixedClumps);
 
     const nearCap = Math.max(256, this.cfg.MAX_NEAR_TREES);
     const midCap = Math.max(256, this.cfg.MAX_MID_CLUMPS);
+    const grassCap = Math.max(3200, Math.ceil(nearCap * 2.5));
 
     this.nearConifers = this.makeBucket(this.cardGeo, this.coniferMat, nearCap, this.coniferDepth, true);
+    this.nearScotsPines = this.makeBucket(this.cardGeo, this.scotsPineMat, Math.ceil(nearCap * 0.65), this.scotsPineDepth, true);
+    this.nearTallPines = this.makeBucket(this.cardGeo, this.tallPineMat, Math.ceil(nearCap * 0.60), this.tallPineDepth, true);
+    this.nearOaks = this.makeBucket(this.cardGeo, this.oakMat, Math.ceil(nearCap * 0.65), this.oakDepth, true);
     this.nearBroads = this.makeBucket(this.cardGeo, this.broadMat, nearCap, this.broadDepth, true);
     this.nearBirches = this.makeBucket(this.cardGeo, this.birchMat, Math.ceil(nearCap * 0.65), this.birchDepth, true);
     this.nearDwarves = this.makeBucket(this.cardGeo, this.dwarfMat, Math.ceil(nearCap * 0.55), this.dwarfDepth, true);
-    this.nearTrunks = this.makeBucket(this.trunkGeo, this.trunkMat, nearCap, undefined, true);
-    this.nearBushes = this.makeBucket(this.cardGeo, this.bushMat, Math.ceil(nearCap * 0.65));
-    this.nearFerns = this.makeBucket(this.cardGeo, this.fernMat, Math.ceil(nearCap * 0.65));
+
+    this.nearSpruceTrunks = this.makeBucket(this.trunkGeo, this.spruceTrunkMat, nearCap, undefined, true);
+    this.nearOakTrunks = this.makeBucket(this.trunkGeo, this.oakTrunkMat, nearCap, undefined, true);
+    this.nearBirchTrunks = this.makeBucket(this.trunkGeo, this.birchTrunkMat, Math.ceil(nearCap * 0.65), undefined, true);
+    this.nearPineTrunks = this.makeBucket(this.trunkGeo, this.pineTrunkMat, Math.ceil(nearCap * 0.85), undefined, true);
+
+    this.nearBushes = this.makeBucket(this.cardGeo, this.bushMat, Math.ceil(nearCap * 0.9));
+    this.nearBerryBushes = this.makeBucket(this.cardGeo, this.berryBushMat, Math.ceil(nearCap * 0.9));
+    this.nearJuniperBushes = this.makeBucket(this.cardGeo, this.juniperBushMat, Math.ceil(nearCap * 0.9));
+    this.nearFerns = this.makeBucket(this.cardGeo, this.fernMat, grassCap);
+    this.nearGrassTufts = this.makeBucket(this.cardGeo, this.grassTuftMat, grassCap);
+    this.nearTallGrass = this.makeBucket(this.cardGeo, this.tallGrassMat, grassCap);
+    this.nearForestGrass = this.makeBucket(this.cardGeo, this.forestGrassMat, grassCap);
 
     this.midConiferClumps = this.makeBucket(this.cardGeo, this.coniferClumpMat, midCap);
     this.midBroadClumps = this.makeBucket(this.cardGeo, this.broadClumpMat, midCap);
@@ -462,10 +561,16 @@ export class VegetationSystem {
     if (this.castShadows === cast) return;
     this.castShadows = cast;
     this.nearConifers.mesh.castShadow = cast;
+    this.nearScotsPines.mesh.castShadow = cast;
+    this.nearTallPines.mesh.castShadow = cast;
+    this.nearOaks.mesh.castShadow = cast;
     this.nearBroads.mesh.castShadow = cast;
     this.nearBirches.mesh.castShadow = cast;
     this.nearDwarves.mesh.castShadow = cast;
-    this.nearTrunks.mesh.castShadow = cast;
+    this.nearSpruceTrunks.mesh.castShadow = cast;
+    this.nearOakTrunks.mesh.castShadow = cast;
+    this.nearBirchTrunks.mesh.castShadow = cast;
+    this.nearPineTrunks.mesh.castShadow = cast;
   }
 
   setChunkField(key: string, minX: number, minZ: number, sizeM: number, field: ForestField): void {
@@ -633,6 +738,23 @@ export class VegetationSystem {
     return null;
   }
 
+  private isExcludedByWaterOrBeach(wx: number, wz: number, h: number, band: 'near' | 'mid', isGround: boolean): boolean {
+    const beachAlpha = this.sampleBeachAlphaAt(wx, wz);
+    if (beachAlpha > 0) {
+      if (band === 'mid' && beachAlpha > 0.12) return true;
+      if (isGround && beachAlpha > 0.55) return true;
+      if (!isGround && beachAlpha > 0.14) return true;
+    }
+    if (this.waterDetector) {
+      const marginM = band === 'mid' ? 18.0 : isGround ? 5.0 : 14.0;
+      const maxAboveWaterM = band === 'mid' ? 7.0 : isGround ? 3.0 : 6.5;
+      if (this.waterDetector.isOnWaterMesh(wx, wz, h, marginM, maxAboveWaterM)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private buildCachedCell(cellX: number, cellZ: number, band: 'near' | 'mid'): CachedCell | null {
     const cellSize = band === 'near' ? NEAR_CELL_M : MID_CELL_M;
     const cx = (cellX + 0.5) * cellSize;
@@ -654,12 +776,23 @@ export class VegetationSystem {
     });
 
     const conifers: number[] = [];
+    const scotsPines: number[] = [];
+    const tallPines: number[] = [];
+    const oaks: number[] = [];
     const broads: number[] = [];
     const birches: number[] = [];
     const dwarves: number[] = [];
-    const trunks: number[] = [];
+    const spruceTrunks: number[] = [];
+    const oakTrunks: number[] = [];
+    const birchTrunks: number[] = [];
+    const pineTrunks: number[] = [];
     const bushes: number[] = [];
+    const berryBushes: number[] = [];
+    const juniperBushes: number[] = [];
     const ferns: number[] = [];
+    const grassTufts: number[] = [];
+    const tallGrass: number[] = [];
+    const forestGrass: number[] = [];
     const coniferClumps: number[] = [];
     const broadClumps: number[] = [];
     const mixedClumps: number[] = [];
@@ -676,23 +809,16 @@ export class VegetationSystem {
       const inst = instances[i];
       const h = this.sampler.heightAt(inst.wx, inst.wz);
       if (h === null) continue;
-      // Check fast O(1) beach mask first: keep trees & mid clumps completely behind the beach belt
-      const beachAlpha = this.sampleBeachAlphaAt(inst.wx, inst.wz);
-      if (beachAlpha > 0) {
-        if (band === 'mid' && beachAlpha > 0.12) continue;
-        if (inst.isUndergrowth && beachAlpha > 0.55) continue;
-        if (!inst.isUndergrowth && beachAlpha > 0.14) continue;
-      }
-      // Inhibit vegetation anywhere on or along the shoreline slope of rendered water meshes
-      if (this.waterDetector) {
-        const marginM = band === 'mid' ? 18.0 : inst.isUndergrowth ? 5.0 : 14.0;
-        const maxAboveWaterM = band === 'mid' ? 7.0 : inst.isUndergrowth ? 3.0 : 6.5;
-        if (this.waterDetector.isOnWaterMesh(inst.wx, inst.wz, h, marginM, maxAboveWaterM)) {
-          continue;
-        }
-      }
+      if (this.isExcludedByWaterOrBeach(inst.wx, inst.wz, h, band, inst.isUndergrowth)) continue;
+
       if (h < minY) minY = h;
       if (h + inst.heightM > maxY) maxY = h + inst.heightM;
+
+      const isConiferSp =
+        inst.species === SPECIES_CONIFER ||
+        inst.species === SPECIES_SCOTS_PINE ||
+        inst.species === SPECIES_TALL_PINE ||
+        inst.species === SPECIES_DWARF_PINE;
 
       if (band === 'mid') {
         const safeH = clamp(inst.heightM, 4, 28);
@@ -702,12 +828,11 @@ export class VegetationSystem {
         _quat.setFromEuler(_euler);
         _scale.set(safeW, safeH, safeW);
         _m4.compose(_pos, _quat, _scale);
-        const target =
-          inst.species === SPECIES_CONIFER || inst.species === SPECIES_DWARF_PINE
-            ? coniferClumps
-            : inst.species === SPECIES_BROADLEAF
-              ? broadClumps
-              : mixedClumps;
+        const target = isConiferSp
+          ? coniferClumps
+          : inst.species === SPECIES_BROADLEAF || inst.species === SPECIES_OAK
+            ? broadClumps
+            : mixedClumps;
         for (let k = 0; k < 16; k++) target.push(_m4.elements[k]);
         clumpCount++;
         continue;
@@ -716,51 +841,81 @@ export class VegetationSystem {
       if (inst.isUndergrowth) {
         const safeH = clamp(inst.heightM, 0.5, 2.8);
         const safeW = clamp(inst.widthM, 0.5, safeH * 1.5);
-        _pos.set(inst.wx, h - 0.18, inst.wz);
+        _pos.set(inst.wx, h - 0.16, inst.wz);
         _euler.set(0, inst.yaw, 0);
         _quat.setFromEuler(_euler);
         _scale.set(safeW, safeH, safeW);
         _m4.compose(_pos, _quat, _scale);
-        const useFern = inst.species === SPECIES_BROADLEAF || hash2D(Math.round(inst.wx), Math.round(inst.wz), 8819) > 0.52;
-        const target = useFern ? ferns : bushes;
+        const roll = hash2D(Math.round(inst.wx), Math.round(inst.wz), 8819);
+        const target = isConiferSp
+          ? roll > 0.62 ? juniperBushes : roll > 0.28 ? ferns : berryBushes
+          : roll > 0.60 ? bushes : roll > 0.25 ? ferns : berryBushes;
         for (let k = 0; k < 16; k++) target.push(_m4.elements[k]);
         undergrowthCount++;
         continue;
       }
 
-      // Near individual tree (stays vertical on slopes, clamped relative to tree height)
       _euler.set(0, inst.yaw, 0);
       _quat.setFromEuler(_euler);
 
-      const safeTreeH = clamp(inst.heightM, 2.0, 32.0);
-      const safeTreeW = clamp(inst.widthM, 1.5, safeTreeH * 1.18);
+      const safeTreeH = clamp(inst.heightM, 2.0, 36.0);
+      const safeTreeW = clamp(inst.widthM, 1.5, safeTreeH * 1.24);
+      const sp = inst.species;
       const crownBaseFrac =
-        inst.species === SPECIES_DWARF_PINE
+        sp === SPECIES_DWARF_PINE
           ? 0.0
-          : inst.species === SPECIES_CONIFER
-            ? 0.14
-            : 0.30;
+          : sp === SPECIES_CONIFER
+            ? 0.12
+            : sp === SPECIES_TALL_PINE
+              ? 0.24
+              : sp === SPECIES_SCOTS_PINE
+                ? 0.40
+                : sp === SPECIES_OAK
+                  ? 0.24
+                  : 0.28;
       const crownH = safeTreeH * (1 - crownBaseFrac);
       _pos.set(inst.wx, h - 0.3 + safeTreeH * crownBaseFrac, inst.wz);
       _scale.set(safeTreeW, crownH, safeTreeW);
       _m4.compose(_pos, _quat, _scale);
 
       const crownTarget =
-        inst.species === SPECIES_CONIFER
+        sp === SPECIES_CONIFER
           ? conifers
-          : inst.species === SPECIES_BROADLEAF
-            ? broads
-            : inst.species === SPECIES_BIRCH
-              ? birches
-              : dwarves;
+          : sp === SPECIES_SCOTS_PINE
+            ? scotsPines
+            : sp === SPECIES_TALL_PINE
+              ? tallPines
+              : sp === SPECIES_OAK
+                ? oaks
+                : sp === SPECIES_BROADLEAF
+                  ? broads
+                  : sp === SPECIES_BIRCH
+                    ? birches
+                    : dwarves;
       for (let k = 0; k < 16; k++) crownTarget.push(_m4.elements[k]);
 
-      if (inst.species !== SPECIES_DWARF_PINE && inst.trunkRadiusM > 0) {
-        const trunkH = inst.heightM * (inst.species === SPECIES_CONIFER ? 0.68 : 0.60);
+      if (sp !== SPECIES_DWARF_PINE && inst.trunkRadiusM > 0) {
+        const trunkFrac =
+          sp === SPECIES_SCOTS_PINE
+            ? 0.72
+            : sp === SPECIES_TALL_PINE
+              ? 0.68
+              : sp === SPECIES_BIRCH
+                ? 0.64
+                : 0.58;
+        const trunkH = inst.heightM * trunkFrac;
         _pos.set(inst.wx, h - 0.35, inst.wz);
         _scale.set(inst.trunkRadiusM, trunkH, inst.trunkRadiusM);
         _m4.compose(_pos, _quat, _scale);
-        for (let k = 0; k < 16; k++) trunks.push(_m4.elements[k]);
+        const trunkTarget =
+          sp === SPECIES_BIRCH
+            ? birchTrunks
+            : sp === SPECIES_SCOTS_PINE || sp === SPECIES_TALL_PINE
+              ? pineTrunks
+              : sp === SPECIES_OAK || sp === SPECIES_BROADLEAF
+                ? oakTrunks
+                : spruceTrunks;
+        for (let k = 0; k < 16; k++) trunkTarget.push(_m4.elements[k]);
         trunksColl.push({ x: inst.wx, z: inst.wz, radius: inst.trunkRadiusM });
       }
 
@@ -768,6 +923,49 @@ export class VegetationSystem {
         casters.push({ x: inst.wx, y: h, z: inst.wz, radius: clamp(inst.widthM * 0.42, 1.8, 5.4) });
       }
       treeCount++;
+    }
+
+    // Separate dense ground-cover pass for NEAR cells (grasses, ferns, low shrubs)
+    if (band === 'near') {
+      const groundItems = generateGroundCoverInstances({
+        cellX,
+        cellZ,
+        cellSizeM: cellSize,
+        densityScale: effDensity * 0.95,
+        maxInstances: 1250,
+        sampleAt: (wx, wz) => this.sampleForestAt(wx, wz),
+      });
+      for (let i = 0; i < groundItems.length; i++) {
+        const gc = groundItems[i];
+        const h = this.sampler.heightAt(gc.wx, gc.wz);
+        if (h === null) continue;
+        if (this.isExcludedByWaterOrBeach(gc.wx, gc.wz, h, band, true)) continue;
+        if (h < minY) minY = h;
+        if (h + gc.heightM > maxY) maxY = h + gc.heightM;
+
+        _pos.set(gc.wx, h - 0.08, gc.wz);
+        _euler.set(0, gc.yaw, 0);
+        _quat.setFromEuler(_euler);
+        _scale.set(gc.widthM, gc.heightM, gc.widthM);
+        _m4.compose(_pos, _quat, _scale);
+
+        const target =
+          gc.kind === 'bush'
+            ? bushes
+            : gc.kind === 'berryBush'
+              ? berryBushes
+              : gc.kind === 'juniperBush'
+                ? juniperBushes
+                : gc.kind === 'fern'
+                  ? ferns
+                  : gc.kind === 'grassTuft'
+                    ? grassTufts
+                    : gc.kind === 'tallGrass'
+                      ? tallGrass
+                      : forestGrass;
+        for (let k = 0; k < 16; k++) target.push(_m4.elements[k]);
+        undergrowthCount++;
+      }
     }
 
     const cy = (minY + maxY) * 0.5;
@@ -783,12 +981,23 @@ export class VegetationSystem {
       cz,
       radius,
       conifers: new Float32Array(conifers),
+      scotsPines: new Float32Array(scotsPines),
+      tallPines: new Float32Array(tallPines),
+      oaks: new Float32Array(oaks),
       broads: new Float32Array(broads),
       birches: new Float32Array(birches),
       dwarves: new Float32Array(dwarves),
-      trunks: new Float32Array(trunks),
+      spruceTrunks: new Float32Array(spruceTrunks),
+      oakTrunks: new Float32Array(oakTrunks),
+      birchTrunks: new Float32Array(birchTrunks),
+      pineTrunks: new Float32Array(pineTrunks),
       bushes: new Float32Array(bushes),
+      berryBushes: new Float32Array(berryBushes),
+      juniperBushes: new Float32Array(juniperBushes),
       ferns: new Float32Array(ferns),
+      grassTufts: new Float32Array(grassTufts),
+      tallGrass: new Float32Array(tallGrass),
+      forestGrass: new Float32Array(forestGrass),
       coniferClumps: new Float32Array(coniferClumps),
       broadClumps: new Float32Array(broadClumps),
       mixedClumps: new Float32Array(mixedClumps),
@@ -907,12 +1116,23 @@ export class VegetationSystem {
 
   private packVisibleInstances(camera: THREE.Camera, px: number, pz: number): void {
     this.resetBucket(this.nearConifers);
+    this.resetBucket(this.nearScotsPines);
+    this.resetBucket(this.nearTallPines);
+    this.resetBucket(this.nearOaks);
     this.resetBucket(this.nearBroads);
     this.resetBucket(this.nearBirches);
     this.resetBucket(this.nearDwarves);
-    this.resetBucket(this.nearTrunks);
+    this.resetBucket(this.nearSpruceTrunks);
+    this.resetBucket(this.nearOakTrunks);
+    this.resetBucket(this.nearBirchTrunks);
+    this.resetBucket(this.nearPineTrunks);
     this.resetBucket(this.nearBushes);
+    this.resetBucket(this.nearBerryBushes);
+    this.resetBucket(this.nearJuniperBushes);
     this.resetBucket(this.nearFerns);
+    this.resetBucket(this.nearGrassTufts);
+    this.resetBucket(this.nearTallGrass);
+    this.resetBucket(this.nearForestGrass);
     this.resetBucket(this.midConiferClumps);
     this.resetBucket(this.midBroadClumps);
     this.resetBucket(this.midMixedClumps);
@@ -925,6 +1145,7 @@ export class VegetationSystem {
     const midR = Math.max(nearR + 60, this.getEffectiveMidRadius());
     const maxNearTrees = this.cfg.MAX_NEAR_TREES;
     const maxMidClumps = this.cfg.MAX_MID_CLUMPS;
+    const groundRangeSq = (nearR * 0.78 + NEAR_CELL_M * 0.75) ** 2;
 
     // Order near cells nearest-first so instance cap keeps the closest canopy crisp
     const visibleNear: Array<{ cell: CachedCell; distSq: number }> = [];
@@ -944,21 +1165,40 @@ export class VegetationSystem {
     let nearUsed = 0;
     let undergrowthUsed = 0;
     for (let i = 0; i < visibleNear.length; i++) {
-      const c = visibleNear[i].cell;
+      const item = visibleNear[i];
+      const c = item.cell;
       if (nearUsed < maxNearTrees) {
         let budget = maxNearTrees - nearUsed;
         const a1 = this.appendBucket(this.nearConifers, c.conifers, budget);
         budget -= a1;
-        const a2 = this.appendBucket(this.nearBroads, c.broads, budget);
+        const a2 = this.appendBucket(this.nearScotsPines, c.scotsPines, budget);
         budget -= a2;
-        const a3 = this.appendBucket(this.nearBirches, c.birches, budget);
+        const a3 = this.appendBucket(this.nearTallPines, c.tallPines, budget);
         budget -= a3;
-        const a4 = this.appendBucket(this.nearDwarves, c.dwarves, budget);
-        nearUsed += a1 + a2 + a3 + a4;
-        this.appendBucket(this.nearTrunks, c.trunks, maxNearTrees - this.nearTrunks.used);
+        const a4 = this.appendBucket(this.nearOaks, c.oaks, budget);
+        budget -= a4;
+        const a5 = this.appendBucket(this.nearBroads, c.broads, budget);
+        budget -= a5;
+        const a6 = this.appendBucket(this.nearBirches, c.birches, budget);
+        budget -= a6;
+        const a7 = this.appendBucket(this.nearDwarves, c.dwarves, budget);
+        nearUsed += a1 + a2 + a3 + a4 + a5 + a6 + a7;
+
+        this.appendBucket(this.nearSpruceTrunks, c.spruceTrunks);
+        this.appendBucket(this.nearOakTrunks, c.oakTrunks);
+        this.appendBucket(this.nearBirchTrunks, c.birchTrunks);
+        this.appendBucket(this.nearPineTrunks, c.pineTrunks);
       }
-      undergrowthUsed += this.appendBucket(this.nearBushes, c.bushes);
-      undergrowthUsed += this.appendBucket(this.nearFerns, c.ferns);
+
+      if (item.distSq <= groundRangeSq) {
+        undergrowthUsed += this.appendBucket(this.nearBushes, c.bushes);
+        undergrowthUsed += this.appendBucket(this.nearBerryBushes, c.berryBushes);
+        undergrowthUsed += this.appendBucket(this.nearJuniperBushes, c.juniperBushes);
+        undergrowthUsed += this.appendBucket(this.nearFerns, c.ferns);
+        undergrowthUsed += this.appendBucket(this.nearGrassTufts, c.grassTufts);
+        undergrowthUsed += this.appendBucket(this.nearTallGrass, c.tallGrass);
+        undergrowthUsed += this.appendBucket(this.nearForestGrass, c.forestGrass);
+      }
     }
 
     const visibleMid: Array<{ cell: CachedCell; distSq: number }> = [];
@@ -986,12 +1226,23 @@ export class VegetationSystem {
     }
 
     this.finalizeBucket(this.nearConifers);
+    this.finalizeBucket(this.nearScotsPines);
+    this.finalizeBucket(this.nearTallPines);
+    this.finalizeBucket(this.nearOaks);
     this.finalizeBucket(this.nearBroads);
     this.finalizeBucket(this.nearBirches);
     this.finalizeBucket(this.nearDwarves);
-    this.finalizeBucket(this.nearTrunks);
+    this.finalizeBucket(this.nearSpruceTrunks);
+    this.finalizeBucket(this.nearOakTrunks);
+    this.finalizeBucket(this.nearBirchTrunks);
+    this.finalizeBucket(this.nearPineTrunks);
     this.finalizeBucket(this.nearBushes);
+    this.finalizeBucket(this.nearBerryBushes);
+    this.finalizeBucket(this.nearJuniperBushes);
     this.finalizeBucket(this.nearFerns);
+    this.finalizeBucket(this.nearGrassTufts);
+    this.finalizeBucket(this.nearTallGrass);
+    this.finalizeBucket(this.nearForestGrass);
     this.finalizeBucket(this.midConiferClumps);
     this.finalizeBucket(this.midBroadClumps);
     this.finalizeBucket(this.midMixedClumps);
@@ -1121,28 +1372,53 @@ export class VegetationSystem {
   dispose(): void {
     this.clear();
     this.disposeBucket(this.nearConifers);
+    this.disposeBucket(this.nearScotsPines);
+    this.disposeBucket(this.nearTallPines);
+    this.disposeBucket(this.nearOaks);
     this.disposeBucket(this.nearBroads);
     this.disposeBucket(this.nearBirches);
     this.disposeBucket(this.nearDwarves);
-    this.disposeBucket(this.nearTrunks);
+    this.disposeBucket(this.nearSpruceTrunks);
+    this.disposeBucket(this.nearOakTrunks);
+    this.disposeBucket(this.nearBirchTrunks);
+    this.disposeBucket(this.nearPineTrunks);
     this.disposeBucket(this.nearBushes);
+    this.disposeBucket(this.nearBerryBushes);
+    this.disposeBucket(this.nearJuniperBushes);
     this.disposeBucket(this.nearFerns);
+    this.disposeBucket(this.nearGrassTufts);
+    this.disposeBucket(this.nearTallGrass);
+    this.disposeBucket(this.nearForestGrass);
     this.disposeBucket(this.midConiferClumps);
     this.disposeBucket(this.midBroadClumps);
     this.disposeBucket(this.midMixedClumps);
     this.cardGeo.dispose();
     this.trunkGeo.dispose();
     this.coniferMat.dispose();
+    this.scotsPineMat.dispose();
+    this.tallPineMat.dispose();
+    this.oakMat.dispose();
     this.broadMat.dispose();
     this.birchMat.dispose();
     this.dwarfMat.dispose();
-    this.trunkMat.dispose();
+    this.spruceTrunkMat.dispose();
+    this.oakTrunkMat.dispose();
+    this.birchTrunkMat.dispose();
+    this.pineTrunkMat.dispose();
     this.bushMat.dispose();
+    this.berryBushMat.dispose();
+    this.juniperBushMat.dispose();
     this.fernMat.dispose();
+    this.grassTuftMat.dispose();
+    this.tallGrassMat.dispose();
+    this.forestGrassMat.dispose();
     this.coniferClumpMat.dispose();
     this.broadClumpMat.dispose();
     this.mixedClumpMat.dispose();
     this.coniferDepth.dispose();
+    this.scotsPineDepth.dispose();
+    this.tallPineDepth.dispose();
+    this.oakDepth.dispose();
     this.broadDepth.dispose();
     this.birchDepth.dispose();
     this.dwarfDepth.dispose();

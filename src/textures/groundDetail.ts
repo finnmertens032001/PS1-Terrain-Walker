@@ -404,28 +404,37 @@ function fillRockyScree(buf: Uint8ClampedArray, size: number, seed: number): voi
 function fillNeedles(buf: Uint8ClampedArray, size: number, seed: number, mossy: boolean): void {
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
-      const humus = tileableNoise2D((x / size) * 6, (y / size) * 6, 6, 6, seed);
+      const humus = tileableNoise2D((x / size) * 5, (y / size) * 5, 5, 5, seed);
       const med = tileableNoise2D((x / size) * 14, (y / size) * 14, 14, 14, seed + 13);
       const fine = hash2D(x, y, seed + 29);
-      const mossPatch = mossy && humus > 0.62 ? 1 : 0;
-      const mod = (med - 0.5) * 26 + (fine - 0.5) * 18;
+      const mossPatch = mossy && humus > 0.56 ? 1 : 0;
+      const dampSoil = humus < 0.34 ? -10 : 0;
+      const mod = (med - 0.5) * 24 + (fine - 0.5) * 16;
       if (mossPatch) {
-        setPixel(buf, size, x, y, 48 + mod * 0.6, 66 + mod, 32 + mod * 0.4);
+        setPixel(buf, size, x, y, 36 + mod * 0.6, 56 + mod, 26 + mod * 0.4);
       } else {
-        setPixel(buf, size, x, y, 68 + (humus - 0.5) * 22 + mod, 54 + mod * 0.8, 34 + mod * 0.6);
+        setPixel(
+          buf,
+          size,
+          x,
+          y,
+          54 + (humus - 0.5) * 20 + dampSoil + mod,
+          42 + dampSoil * 0.8 + mod * 0.8,
+          26 + dampSoil * 0.6 + mod * 0.6,
+        );
       }
     }
   }
-  const needles = Math.round(size * size * 0.058);
+  const needles = Math.round(size * size * 0.072);
   for (let i = 0; i < needles; i++) {
     const x = Math.floor(hash2D(i, 1, seed + 283) * size);
     const y = Math.floor(hash2D(i, 2, seed + 293) * size);
     const ang = hash2D(i, 3, seed + 307) * Math.PI * 2;
     const len = 3 + hash2D(i, 4, seed + 311) * 4.5;
     const kind = hash2D(i, 5, seed + 313);
-    const r0 = kind < 0.35 ? 46 : kind < 0.72 ? 84 : 104;
-    const g0 = kind < 0.35 ? 40 : kind < 0.72 ? 62 : 76;
-    const b0 = kind < 0.35 ? 24 : kind < 0.72 ? 36 : 44;
+    const r0 = kind < 0.35 ? 42 : kind < 0.72 ? 78 : 98;
+    const g0 = kind < 0.35 ? 34 : kind < 0.72 ? 56 : 70;
+    const b0 = kind < 0.35 ? 20 : kind < 0.72 ? 32 : 40;
     stampStroke(
       buf,
       size,
@@ -440,34 +449,43 @@ function fillNeedles(buf: Uint8ClampedArray, size: number, seed: number, mossy: 
       r0 + 18,
       g0 + 12,
       b0 + 6,
-      0.88,
+      0.9,
     );
   }
-  // Occasional small dark twigs
-  const twigs = Math.round(size * 0.2);
+  // Small dark twigs & cones on rich pine floor
+  const twigs = Math.round(size * 0.28);
   for (let i = 0; i < twigs; i++) {
     const x = Math.floor(hash2D(i, 1, seed + 317) * size);
     const y = Math.floor(hash2D(i, 2, seed + 331) * size);
     const ang = hash2D(i, 3, seed + 337) * Math.PI * 2;
-    const len = 6 + hash2D(i, 4, seed + 347) * 8;
-    stampStroke(buf, size, x, y, Math.cos(ang) * len, Math.sin(ang) * len, Math.ceil(len), 46, 36, 26, 78, 60, 42, 0.9);
+    const len = 5 + hash2D(i, 4, seed + 347) * 8;
+    stampStroke(buf, size, x, y, Math.cos(ang) * len, Math.sin(ang) * len, Math.ceil(len), 40, 30, 20, 72, 54, 36, 0.92);
   }
 }
 
 function fillLeafLitter(buf: Uint8ClampedArray, size: number, seed: number, darker: boolean): void {
-  const baseR = darker ? 52 : 66;
-  const baseG = darker ? 40 : 48;
-  const baseB = darker ? 28 : 30;
+  const baseR = darker ? 44 : 56;
+  const baseG = darker ? 34 : 42;
+  const baseB = darker ? 22 : 26;
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const humus = tileableNoise2D((x / size) * 5, (y / size) * 5, 5, 5, seed);
       const med = tileableNoise2D((x / size) * 14, (y / size) * 14, 14, 14, seed + 17);
       const fine = hash2D(x, y, seed + 31);
-      const mod = (humus - 0.5) * 26 + (med - 0.5) * 22 + (fine - 0.5) * 16;
+      const richLoam = humus < 0.35 ? -10 : humus > 0.72 ? 6 : 0;
+      const mod = (humus - 0.5) * 24 + (med - 0.5) * 20 + (fine - 0.5) * 14 + richLoam;
       setPixel(buf, size, x, y, baseR + mod, baseG + mod * 0.85, baseB + mod * 0.65);
     }
   }
-  const leaves = Math.round(size * 2.5);
+  // Occasional mossy root flecks in rich deciduous soil
+  const mossSpots = Math.round(size * 0.45);
+  for (let i = 0; i < mossSpots; i++) {
+    const mx = Math.floor(hash2D(i, 1, seed + 401) * size);
+    const my = Math.floor(hash2D(i, 2, seed + 409) * size);
+    const rad = 1.5 + hash2D(i, 3, seed + 419) * 2.5;
+    stampDisc(buf, size, mx, my, rad, 42, 58, 28, 0.55);
+  }
+  const leaves = Math.round(size * 3.0);
   for (let i = 0; i < leaves; i++) {
     const cx = Math.floor(hash2D(i, 1, seed + 353) * size);
     const cy = Math.floor(hash2D(i, 2, seed + 359) * size);
@@ -475,17 +493,15 @@ function fillLeafLitter(buf: Uint8ClampedArray, size: number, seed: number, dark
     const len = 2 + hash2D(i, 4, seed + 373) * 3;
     const wid = 1.1 + hash2D(i, 5, seed + 379) * 1.6;
     const tone = hash2D(i, 6, seed + 383);
-    // Russet, ochre, umber, faded olive leaves
-    let lr = 104, lg = 72, lb = 42;
-    if (tone < 0.25) { lr = 122; lg = 88; lb = 48; }
-    else if (tone < 0.5) { lr = 102; lg = 58; lb = 38; }
-    else if (tone < 0.78) { lr = 76; lg = 56; lb = 36; }
-    else { lr = 88; lg = 92; lb = 46; }
+    let lr = 96, lg = 66, lb = 38;
+    if (tone < 0.25) { lr = 114; lg = 82; lb = 44; }
+    else if (tone < 0.5) { lr = 94; lg = 52; lb = 34; }
+    else if (tone < 0.78) { lr = 68; lg = 50; lb = 32; }
+    else { lr = 80; lg = 86; lb = 42; }
     if (darker) { lr *= 0.82; lg *= 0.82; lb *= 0.82; }
     const cos = Math.cos(ang);
     const sin = Math.sin(ang);
-    // Soft shadow under leaf
-    stampDisc(buf, size, cx + 1, cy + 1, Math.max(1.2, wid), 34, 26, 18, 0.24);
+    stampDisc(buf, size, cx + 1, cy + 1, Math.max(1.2, wid), 28, 22, 16, 0.28);
     for (let u = -Math.ceil(len); u <= Math.ceil(len); u++) {
       const span = wid * (1 - Math.abs(u) / (len + 0.5));
       for (let v = -Math.ceil(span); v <= Math.ceil(span); v++) {

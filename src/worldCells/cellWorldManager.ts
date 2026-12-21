@@ -33,6 +33,7 @@ import { buildEntrancePortal, type PortalSpec } from '../caves/portal';
 import type { CaveEntrance, CaveWorldData } from '../caves/types';
 import type { PsxSharedUniforms } from '../style/psxShaderChunks';
 import { createTerrainMaterial } from '../terrain/terrainShader';
+import type { BarkTextureSet } from '../textures/bark';
 import type { FoliageTextureSet } from '../textures/foliage';
 import { createGroundDetailTextures, type GroundDetailTextureSet } from '../textures/groundDetail';
 import type { TileData, WorldData } from '../worldBake/types';
@@ -88,6 +89,7 @@ export interface CellTerrainTextures {
   forestFloor: THREE.Texture;
   foliage: FoliageTextureSet;
   bark: THREE.Texture;
+  barks?: BarkTextureSet;
 }
 
 export class CellWorldManager {
@@ -145,7 +147,7 @@ export class CellWorldManager {
     this.group.name = 'bounded-cell-world';
     this.group.visible = false;
     scene.add(this.group);
-    this.vegetation = new CellVegetationSystem(scene, tex.foliage, tex.bark);
+    this.vegetation = new CellVegetationSystem(scene, tex.foliage, tex.barks ?? tex.bark);
     this.vegetation.setVisible(false);
     this.farForest = new FarForestSystem(scene, tex.foliage, this.cfg.vegMidRadiusM, this.cfg.maxDrawM);
     this.farForest.setVisible(false);

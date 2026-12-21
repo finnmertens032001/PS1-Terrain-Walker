@@ -18,13 +18,28 @@ export const SPECIES_CONIFER = 1;
 export const SPECIES_BROADLEAF = 2;
 export const SPECIES_BIRCH = 3;
 export const SPECIES_DWARF_PINE = 4;
+export const SPECIES_OAK = 5;
+export const SPECIES_SCOTS_PINE = 6;
+export const SPECIES_TALL_PINE = 7;
 
 export type ForestSpeciesCode =
   | typeof SPECIES_NONE
   | typeof SPECIES_CONIFER
   | typeof SPECIES_BROADLEAF
   | typeof SPECIES_BIRCH
-  | typeof SPECIES_DWARF_PINE;
+  | typeof SPECIES_DWARF_PINE
+  | typeof SPECIES_OAK
+  | typeof SPECIES_SCOTS_PINE
+  | typeof SPECIES_TALL_PINE;
+
+export type GroundCoverKind =
+  | 'grassTuft'
+  | 'tallGrass'
+  | 'forestGrass'
+  | 'fern'
+  | 'bush'
+  | 'berryBush'
+  | 'juniperBush';
 
 export interface ForestField {
   tile: TileCoord;
@@ -74,18 +89,36 @@ export interface ForestInstance {
   isUndergrowth: boolean;
 }
 
+export interface GroundCoverInstance {
+  wx: number;
+  wz: number;
+  kind: GroundCoverKind;
+  heightM: number;
+  widthM: number;
+  yaw: number;
+}
+
 export function decodeTreeHeightM(code: number, species: ForestSpeciesCode): number {
   const t = clamp(code / 255, 0, 1);
   if (species === SPECIES_DWARF_PINE) {
     return lerp(2.8, 7.5, t);
   }
   if (species === SPECIES_BIRCH) {
-    return lerp(8.0, 23.0, t);
+    return lerp(8.5, 22.0, t);
+  }
+  if (species === SPECIES_OAK) {
+    return lerp(11.0, 28.0, t);
   }
   if (species === SPECIES_BROADLEAF) {
     return lerp(10.0, 30.0, t);
   }
-  return lerp(9.0, 35.0, t);
+  if (species === SPECIES_SCOTS_PINE) {
+    return lerp(10.0, 29.0, t);
+  }
+  if (species === SPECIES_TALL_PINE) {
+    return lerp(14.0, 37.0, t);
+  }
+  return lerp(9.0, 34.0, t);
 }
 
 interface Pt2 {
@@ -505,18 +538,29 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
       let sp: ForestSpeciesCode = SPECIES_NONE;
       if (rawDensity[idx] > 0.05 || shrub > 0.25) {
         if (altRatio >= 0.84) {
-          sp = standNoise > 0.74 && altRatio < 0.92 ? SPECIES_CONIFER : SPECIES_DWARF_PINE;
+          sp = standNoise > 0.74 && altRatio < 0.92 ? SPECIES_SCOTS_PINE : SPECIES_DWARF_PINE;
         } else if (altRatio >= 0.54) {
-          sp = standNoise > 0.84 && lum > 76 ? SPECIES_BIRCH : SPECIES_CONIFER;
+          if (standNoise > 0.84 && lum > 76) sp = SPECIES_BIRCH;
+          else if (standNoise > 0.64 && lum > 62) sp = SPECIES_SCOTS_PINE;
+          else if (standNoise < 0.22 && valley > 0.12) sp = SPECIES_TALL_PINE;
+          else sp = SPECIES_CONIFER;
         } else if (altRatio >= 0.30) {
           // Mid-altitude mixed forest
-          if (northFacing > 0.28 || lum < 64 || standNoise < 0.42) sp = SPECIES_CONIFER;
-          else if (standNoise > 0.72 || lum > 88) sp = SPECIES_BIRCH;
+          if (northFacing > 0.28 || lum < 64 || standNoise < 0.42) {
+            if (standNoise < 0.16 && lum > 58) sp = SPECIES_SCOTS_PINE;
+            else if (standNoise > 0.34 && valley > 0.15) sp = SPECIES_TALL_PINE;
+            else sp = SPECIES_CONIFER;
+          } else if (standNoise > 0.72 || lum > 88) sp = SPECIES_BIRCH;
+          else if (standNoise > 0.56 && standNoise <= 0.68) sp = SPECIES_OAK;
           else sp = SPECIES_BROADLEAF;
         } else {
-          // Lowland broadleaf + birch groves + dark north-slope spruce pockets
-          if ((northFacing > 0.35 && standNoise < 0.32) || lum < 52) sp = SPECIES_CONIFER;
-          else if (standNoise > 0.68 || lum > 84) sp = SPECIES_BIRCH;
+          // Lowland oak/broadleaf + birch groves + pine/spruce pockets
+          if ((northFacing > 0.35 && standNoise < 0.32) || lum < 52) {
+            if (standNoise < 0.16 && lum >= 50) sp = SPECIES_TALL_PINE;
+            else if (standNoise > 0.84 && lum >= 50) sp = SPECIES_SCOTS_PINE;
+            else sp = SPECIES_CONIFER;
+          } else if (standNoise > 0.70 || lum > 84) sp = SPECIES_BIRCH;
+          else if (standNoise > 0.54 && standNoise <= 0.67) sp = SPECIES_OAK;
           else sp = SPECIES_BROADLEAF;
         }
       }
@@ -555,8 +599,9 @@ export function computeForestField(opts: ForestFieldOptions): ForestField {
           nSum += rawDensity[ni];
           nCnt++;
           if (realCanopyCell[ni]) realNeighborHits++;
-          if (species[ni] === SPECIES_CONIFER) coniferVotes++;
-          else if (species[ni] === SPECIES_BROADLEAF) broadVotes++;
+          const nSp = species[ni];
+          if (nSp === SPECIES_CONIFER || nSp === SPECIES_SCOTS_PINE || nSp === SPECIES_TALL_PINE) coniferVotes++;
+          else if (nSp === SPECIES_BROADLEAF || nSp === SPECIES_OAK || nSp === SPECIES_BIRCH) broadVotes++;
         }
       }
       const avgNeighbor = nCnt > 0 ? nSum / nCnt : 0;
@@ -641,6 +686,36 @@ export function sampleForestFieldUV(field: ForestField, u: number, v: number): F
   };
 }
 
+/**
+ * Coherently diversifies base CONIFER / BROADLEAF forest tiles into natural groves of
+ * Spruce, Scots Pine, Tall Woodland Pine, Oak, Birch, and Broadleaf (including on
+ * previously cached WorldData tiles).
+ */
+export function resolveTreeRenderSpecies(
+  wx: number,
+  wz: number,
+  baseSpecies: ForestSpeciesCode,
+  roll: number,
+): ForestSpeciesCode {
+  if (baseSpecies === SPECIES_CONIFER) {
+    const grove = fbm2D(wx * 0.014, wz * 0.014, 2, 5113);
+    if (grove > 0.60 && roll > 0.25) return SPECIES_SCOTS_PINE;
+    if (grove < 0.36 && roll > 0.30) return SPECIES_TALL_PINE;
+    if (roll > 0.78) return SPECIES_SCOTS_PINE;
+    if (roll < 0.14) return SPECIES_TALL_PINE;
+    return SPECIES_CONIFER;
+  }
+  if (baseSpecies === SPECIES_BROADLEAF) {
+    const grove = fbm2D(wx * 0.015, wz * 0.015, 2, 5237);
+    if (grove > 0.62 && roll > 0.24) return SPECIES_BIRCH;
+    if (grove < 0.42 && roll > 0.22) return SPECIES_OAK;
+    if (roll > 0.74) return SPECIES_OAK;
+    if (roll < 0.16) return SPECIES_BIRCH;
+    return SPECIES_BROADLEAF;
+  }
+  return baseSpecies;
+}
+
 export interface GenerateCellParams {
   cellX: number;
   cellZ: number;
@@ -664,6 +739,8 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
   const out: ForestInstance[] = [];
   const minX = params.originX ?? cellX * cellSizeM;
   const minZ = params.originZ ?? cellZ * cellSizeM;
+  const maxX = minX + cellSizeM;
+  const maxZ = minZ + cellSizeM;
 
   // Dense NEAR stand: ~2.1m base spacing (~1 tree per 4.4 m^2 at density=1), scaled smoothly with densityScale
   // MID band: ~14m clump spacing (each clump depicts 5-10 trees)
@@ -680,11 +757,14 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
       const hz = cellZ * 397 + gz;
       const jx = hash2D(hx, hz, seedBase + 1);
       const jz = hash2D(hx, hz, seedBase + 3);
-      const wx = minX + (gx + 0.14 + jx * 0.72) * step;
-      const wz = minZ + (gz + 0.14 + jz * 0.72) * step;
+      const wx = clamp(minX + (gx + 0.14 + jx * 0.72) * step, minX + 0.02, maxX - 0.02);
+      const wz = clamp(minZ + (gz + 0.14 + jz * 0.72) * step, minZ + 0.02, maxZ - 0.02);
 
       const sample = sampleAt(wx, wz);
       if (!sample || sample.species === SPECIES_NONE) continue;
+
+      const spRoll = hash2D(hx, hz, seedBase + 29);
+      const species = resolveTreeRenderSpecies(wx, wz, sample.species, spRoll);
 
       const keepRoll = hash2D(hx, hz, seedBase + 7);
       const dTarget = band === 'near' ? sample.density : Math.min(1, sample.density * 1.15);
@@ -699,7 +779,7 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
             out.push({
               wx,
               wz,
-              species: sample.species,
+              species,
               heightM: 1.35 + varS * 1.5,
               widthM: 1.9 + varS * 1.6,
               trunkRadiusM: 0,
@@ -722,7 +802,7 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
         out.push({
           wx,
           wz,
-          species: sample.species,
+          species,
           heightM: clumpH,
           widthM: clumpW,
           trunkRadiusM: 0,
@@ -730,25 +810,37 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
           isUndergrowth: false,
         });
       } else {
-        const maxH = sample.species === SPECIES_DWARF_PINE ? 7.5 : 32;
-        const treeH = clamp(sample.heightM * (0.72 + varB * 0.52), 3, maxH);
+        const maxH = species === SPECIES_DWARF_PINE ? 7.5 : species === SPECIES_TALL_PINE ? 36 : 32;
+        const heightMult = species === SPECIES_TALL_PINE ? 1.12 : species === SPECIES_OAK ? 0.94 : 1.0;
+        const treeH = clamp(sample.heightM * heightMult * (0.72 + varB * 0.52), 3, maxH);
         const widthRatio =
-          sample.species === SPECIES_CONIFER
-            ? 0.48
-            : sample.species === SPECIES_DWARF_PINE
-              ? 1.02
-              : sample.species === SPECIES_BIRCH
-                ? 0.62
-                : 0.78;
-        const treeW = Math.min(treeH * 1.15, treeH * widthRatio * (0.86 + varA * 0.24));
-        const trunkRadiusM = sample.species === SPECIES_DWARF_PINE
-          ? 0.16
-          : clamp(treeH * 0.022, 0.22, 0.62);
+          species === SPECIES_CONIFER
+            ? 0.46
+            : species === SPECIES_TALL_PINE
+              ? 0.40
+              : species === SPECIES_SCOTS_PINE
+                ? 0.58
+                : species === SPECIES_DWARF_PINE
+                  ? 1.04
+                  : species === SPECIES_BIRCH
+                    ? 0.58
+                    : species === SPECIES_OAK
+                      ? 0.94
+                      : 0.78;
+        const treeW = Math.min(treeH * 1.24, treeH * widthRatio * (0.86 + varA * 0.24));
+        const trunkRadiusM =
+          species === SPECIES_DWARF_PINE
+            ? 0.16
+            : species === SPECIES_BIRCH
+              ? clamp(treeH * 0.017, 0.16, 0.42)
+              : species === SPECIES_OAK
+                ? clamp(treeH * 0.032, 0.30, 0.78)
+                : clamp(treeH * 0.022, 0.22, 0.62);
 
         out.push({
           wx,
           wz,
-          species: sample.species,
+          species,
           heightM: treeH,
           widthM: treeW,
           trunkRadiusM,
@@ -756,14 +848,14 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
           isUndergrowth: false,
         });
 
-        // Forest-floor fern/shrub cluster tucked next to broadleaf/mixed trunks
+        // Forest-floor fern/shrub cluster tucked next to trunks
         if (sample.shrubDensity > 0.28 && varB > 0.62 && out.length < maxInstances) {
           const shH = clamp(1.2 + varA * 1.2, 0.8, 2.6);
           const shW = Math.min(shH * 1.45, 1.5 + varA * 1.2);
           out.push({
-            wx: wx + (jx - 0.5) * 1.4,
-            wz: wz + (jz - 0.5) * 1.4,
-            species: sample.species,
+            wx: clamp(wx + (jx - 0.5) * 1.4, minX + 0.02, maxX - 0.02),
+            wz: clamp(wz + (jz - 0.5) * 1.4, minZ + 0.02, maxZ - 0.02),
+            species,
             heightM: shH,
             widthM: shW,
             trunkRadiusM: 0,
@@ -772,6 +864,147 @@ export function generateCellInstances(params: GenerateCellParams): ForestInstanc
           });
         }
       }
+    }
+  }
+
+  return out;
+}
+
+export interface GenerateGroundCoverParams {
+  cellX: number;
+  cellZ: number;
+  cellSizeM: number;
+  originX?: number;
+  originZ?: number;
+  densityScale: number;
+  maxInstances: number;
+  sampleAt: (wx: number, wz: number) => ForestSample | null;
+}
+
+/**
+ * Deterministically generates dense forest-floor grass, sedges, ferns, and low bushes
+ * across a near sub-cell without stealing tree placement capacity.
+ */
+export function generateGroundCoverInstances(params: GenerateGroundCoverParams): GroundCoverInstance[] {
+  const { cellX, cellZ, cellSizeM, densityScale, maxInstances, sampleAt } = params;
+  if (densityScale <= 0.05 || maxInstances <= 0) return [];
+
+  const out: GroundCoverInstance[] = [];
+  const minX = params.originX ?? cellX * cellSizeM;
+  const minZ = params.originZ ?? cellZ * cellSizeM;
+  const maxX = minX + cellSizeM;
+  const maxZ = minZ + cellSizeM;
+
+  // ~1.65 m base spacing => up to ~1,500 ground cover cards per 64 m sub-cell
+  const baseStep = 1.65 / Math.sqrt(clamp(densityScale, 0.35, 1.8));
+  const cols = Math.max(1, Math.round(cellSizeM / baseStep));
+  const step = cellSizeM / cols;
+  const seedBase = 9109;
+
+  for (let gz = 0; gz < cols; gz++) {
+    for (let gx = 0; gx < cols; gx++) {
+      if (out.length >= maxInstances) return out;
+
+      const hx = cellX * 521 + gx;
+      const hz = cellZ * 521 + gz;
+      const jx = hash2D(hx, hz, seedBase + 1);
+      const jz = hash2D(hx, hz, seedBase + 3);
+      const wx = clamp(minX + (gx + 0.08 + jx * 0.84) * step, minX + 0.02, maxX - 0.02);
+      const wz = clamp(minZ + (gz + 0.08 + jz * 0.84) * step, minZ + 0.02, maxZ - 0.02);
+
+      const sample = sampleAt(wx, wz);
+      if (!sample) continue;
+
+      const inForest = sample.species !== SPECIES_NONE && sample.density > 0.10;
+      const meadowGreen = sample.shrubDensity > 0.06;
+      if (!inForest && !meadowGreen) continue;
+
+      const patchNoise = fbm2D(wx * 0.075, wz * 0.075, 2, 9127);
+      const coverProb = inForest
+        ? clamp(0.38 + sample.density * 0.40 + sample.shrubDensity * 0.38 + (patchNoise - 0.5) * 0.22, 0.18, 0.95)
+        : clamp(sample.shrubDensity * 1.45 + (patchNoise - 0.45) * 0.28, 0, 0.82);
+
+      const keepRoll = hash2D(hx, hz, seedBase + 7);
+      if (keepRoll > coverProb) continue;
+
+      const kindRoll = hash2D(hx, hz, seedBase + 13);
+      const varA = hash2D(hx, hz, seedBase + 19);
+      const varB = hash2D(hx, hz, seedBase + 23);
+      const sp = resolveTreeRenderSpecies(wx, wz, sample.species, varB);
+
+      const isConiferForest =
+        sp === SPECIES_CONIFER ||
+        sp === SPECIES_SCOTS_PINE ||
+        sp === SPECIES_TALL_PINE ||
+        sp === SPECIES_DWARF_PINE;
+
+      let kind: GroundCoverKind;
+      let heightM: number;
+      let widthM: number;
+
+      if (!inForest || sample.density < 0.22) {
+        // Open meadow / forest glade: dense grass tufts, tall swaying grass, and occasional berry/hazel bush
+        if (sample.shrubDensity > 0.28 && kindRoll > 0.88) {
+          kind = patchNoise > 0.52 ? 'berryBush' : 'bush';
+          heightM = 0.95 + varA * 0.85;
+          widthM = 1.25 + varB * 0.95;
+        } else if (kindRoll > 0.52 || patchNoise > 0.58) {
+          kind = 'tallGrass';
+          heightM = 0.72 + varA * 0.65;
+          widthM = 0.75 + varB * 0.55;
+        } else {
+          kind = 'grassTuft';
+          heightM = 0.42 + varA * 0.38;
+          widthM = 0.68 + varB * 0.48;
+        }
+      } else if (isConiferForest) {
+        // Pine/spruce floor: bracken ferns, forest sedge grass, juniper & bilberry bushes
+        if (sample.shrubDensity > 0.22 && kindRoll > 0.84) {
+          kind = patchNoise > 0.5 ? 'juniperBush' : 'berryBush';
+          heightM = 0.85 + varA * 0.85;
+          widthM = 1.20 + varB * 1.05;
+        } else if (kindRoll > 0.50 || (patchNoise > 0.55 && kindRoll > 0.32)) {
+          kind = 'fern';
+          heightM = 0.65 + varA * 0.58;
+          widthM = 0.92 + varB * 0.68;
+        } else if (kindRoll > 0.16) {
+          kind = 'forestGrass';
+          heightM = 0.46 + varA * 0.42;
+          widthM = 0.72 + varB * 0.52;
+        } else {
+          kind = 'grassTuft';
+          heightM = 0.40 + varA * 0.32;
+          widthM = 0.65 + varB * 0.42;
+        }
+      } else {
+        // Oak / birch / broadleaf floor: rich ferns, tall woodland grasses, woodland bushes & berry scrub
+        if (sample.shrubDensity > 0.20 && kindRoll > 0.82) {
+          kind = sp === SPECIES_BIRCH || patchNoise > 0.55 ? 'berryBush' : 'bush';
+          heightM = 1.0 + varA * 0.95;
+          widthM = 1.35 + varB * 1.05;
+        } else if (kindRoll > 0.50) {
+          kind = 'fern';
+          heightM = 0.70 + varA * 0.62;
+          widthM = 0.98 + varB * 0.72;
+        } else if (kindRoll > 0.26) {
+          kind = 'forestGrass';
+          heightM = 0.52 + varA * 0.44;
+          widthM = 0.78 + varB * 0.52;
+        } else {
+          kind = 'tallGrass';
+          heightM = 0.76 + varA * 0.58;
+          widthM = 0.78 + varB * 0.52;
+        }
+      }
+
+      out.push({
+        wx,
+        wz,
+        kind,
+        heightM,
+        widthM,
+        yaw: varA * Math.PI * 2,
+      });
     }
   }
 

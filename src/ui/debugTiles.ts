@@ -18,6 +18,9 @@ import {
   SPECIES_BROADLEAF,
   SPECIES_CONIFER,
   SPECIES_DWARF_PINE,
+  SPECIES_OAK,
+  SPECIES_SCOTS_PINE,
+  SPECIES_TALL_PINE,
   type ForestField,
 } from '../world/forestField';
 
@@ -184,6 +187,9 @@ function drawForestFieldToCanvas(canvas: HTMLCanvasElement, field: ForestField |
       } else {
         let cr = 46, cg = 136, cb = 62;
         if (sp === SPECIES_CONIFER) { cr = 24; cg = 96; cb = 52; }
+        else if (sp === SPECIES_SCOTS_PINE) { cr = 42; cg = 112; cb = 54; }
+        else if (sp === SPECIES_TALL_PINE) { cr = 20; cg = 82; cb = 46; }
+        else if (sp === SPECIES_OAK) { cr = 88; cg = 148; cb = 56; }
         else if (sp === SPECIES_BROADLEAF) { cr = 68; cg = 166; cb = 64; }
         else if (sp === SPECIES_BIRCH) { cr = 134; cg = 186; cb = 82; }
         else if (sp === SPECIES_DWARF_PINE) { cr = 64; cg = 118; cb = 92; }

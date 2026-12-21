@@ -19,6 +19,8 @@ import {
   SPECIES_CONIFER,
   SPECIES_DWARF_PINE,
   SPECIES_NONE,
+  SPECIES_SCOTS_PINE,
+  SPECIES_TALL_PINE,
   type ForestSample,
 } from '../world/forestField';
 import { sampleWorldHeight } from './cellSlicer';
@@ -103,7 +105,12 @@ export function generateFarSubCellInstances(params: GenerateFarSubCellParams): F
       const widthM = baseStep * FAR_CLUMP_WIDTH_SCALE * (0.9 + varA * 0.25);
       const heightM = clamp(sample.heightM * (0.95 + varB * 0.28), minH, maxH);
       const speciesGroup =
-        sample.species === SPECIES_CONIFER || sample.species === SPECIES_DWARF_PINE ? 0 : 1;
+        sample.species === SPECIES_CONIFER ||
+        sample.species === SPECIES_SCOTS_PINE ||
+        sample.species === SPECIES_TALL_PINE ||
+        sample.species === SPECIES_DWARF_PINE
+          ? 0
+          : 1;
 
       out.push(wx, y, wz, widthM, heightM, speciesGroup);
     }

@@ -25,7 +25,9 @@ export type HotkeyName =
   | 'pause'
   | 'tuning'
   | 'mute'
-  | 'naturalize';
+  | 'naturalize'
+  | 'inventory'
+  | 'menu';
 
 export class PlayerControls {
   private readonly domElement: HTMLElement;
@@ -34,6 +36,9 @@ export class PlayerControls {
   yaw = -0.35;
   pitch = -0.08;
   flyMode = false;
+  allowFly = true;
+  enabled = true;
+  sensitivity = 0.0022;
   isLocked = false;
   readonly input: InputState = {
     forward: false,
@@ -58,7 +63,19 @@ export class PlayerControls {
 
     this.handleKeyDown = (e) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) return;
+
+      if (e.code === 'Escape' && !e.repeat) {
+        if (!this.isLocked) this.emit('menu');
+        return;
+      }
+
+      if (e.code === 'KeyE' && !e.repeat) {
+        this.emit('inventory');
+        return;
+      }
+
+      if (!this.enabled) return;
 
       switch (e.code) {
         case 'KeyW':
@@ -90,7 +107,7 @@ export class PlayerControls {
           this.input.descend = true;
           break;
         case 'KeyF':
-          if (!e.repeat) {
+          if (!e.repeat && this.allowFly) {
             this.flyMode = !this.flyMode;
             this.emit('fly');
           }
@@ -164,8 +181,8 @@ export class PlayerControls {
     };
 
     this.handleMouseMove = (e) => {
-      if (!this.isLocked) return;
-      const sens = 0.0022;
+      if (!this.isLocked || !this.enabled) return;
+      const sens = this.sensitivity;
       this.yaw -= e.movementX * sens;
       this.pitch = Math.max(-1.45, Math.min(1.45, this.pitch - e.movementY * sens));
     };
@@ -179,6 +196,7 @@ export class PlayerControls {
     this.handleClear = () => this.clearInputs();
 
     this.handleClick = () => {
+      if (!this.enabled) return;
       if (document.pointerLockElement === this.domElement) return;
       try {
         const res = this.domElement.requestPointerLock?.() as unknown as Promise<void> | undefined;

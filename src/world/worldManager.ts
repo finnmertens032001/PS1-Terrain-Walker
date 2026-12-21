@@ -36,6 +36,7 @@ import {
   type WaterCarveIndex,
   type XZPt,
 } from '../terrain/waterModel';
+import type { BarkTextureSet } from '../textures/bark';
 import type { FacadeTextureSet } from '../textures/facades';
 import type { FoliageTextureSet } from '../textures/foliage';
 import type { PropTextureSet } from '../textures/props';
@@ -72,6 +73,7 @@ export interface WorldTextures {
   props: PropTextureSet;
   foliage: FoliageTextureSet;
   bark: THREE.CanvasTexture;
+  barks?: BarkTextureSet;
 }
 
 export interface WorldFrameState {
@@ -185,7 +187,7 @@ export class WorldManager {
     this.roads = new RoadSystem(scene, tex.roads, sampler);
     this.buildings = new BuildingSystem(scene, tex.walls, tex.roofs, tex.facades, sampler);
     this.lamps = new LampSystem(scene, tex.props.rustedMetal, tex.sky.lampGlow);
-    this.vegetation = new VegetationSystem(scene, tex.foliage, tex.bark, sampler, cfg);
+    this.vegetation = new VegetationSystem(scene, tex.foliage, tex.barks ?? tex.bark, sampler, cfg);
     this.vegetation.setWaterDetector(this.water.detector);
     this.water.onBoundsChanged((bounds) => this.vegetation.invalidateBounds(bounds, 12));
     this.blobShadows = new BlobShadowSystem(scene, cfg.MAX_BLOB_SHADOWS);

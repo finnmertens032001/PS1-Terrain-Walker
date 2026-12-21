@@ -2,7 +2,7 @@
  * Single helper creating and disposing the procedural PSX texture pack so main.ts stays tiny.
  */
 
-import { createBarkTexture } from './bark';
+import { createBarkTextures } from './bark';
 import { createCliffTexture } from './cliff';
 import { createFacadeTextures } from './facades';
 import { createFoliageTextures } from './foliage';
@@ -25,7 +25,7 @@ export function createTexturePack() {
   const props = createPropTextures();
   const foliage = createFoliageTextures();
   const sky = createSkyTextures();
-  const bark = createBarkTexture();
+  const barks = createBarkTextures();
 
   return {
     ground,
@@ -38,7 +38,8 @@ export function createTexturePack() {
     props,
     foliage,
     sky,
-    bark,
+    barks,
+    bark: barks.spruce,
     dispose(): void {
       ground.dispose();
       cliff.dispose();
@@ -50,7 +51,7 @@ export function createTexturePack() {
       props.dispose();
       foliage.dispose();
       sky.dispose();
-      bark.dispose();
+      barks.dispose();
     },
   };
 }

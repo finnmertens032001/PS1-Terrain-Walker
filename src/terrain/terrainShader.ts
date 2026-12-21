@@ -301,13 +301,13 @@ export function createTerrainMaterial(
               float rel = clamp(detLuma / detMean, 0.80, 1.22);
               vec3 satBase = sampledDiffuseColor.rgb;
               float satLuma = dot(satBase, vec3(0.2126, 0.7152, 0.0722));
-              // Preserve satellite base hue/brightness while nudging gently toward biome grain
+              // Preserve satellite base hue/brightness in open terrain while pushing rich dark soil & litter inside forests
               vec3 hueMatched = detRgb * (satLuma / max(detLuma, 0.004));
-              float hueAmt = clamp(0.10 + wForest * 0.08 + wScree * 0.08 + wDry * 0.06 + wDirt * 0.06, 0.10, 0.22);
+              float hueAmt = clamp(0.12 + wForest * 0.42 + wScree * 0.10 + wDry * 0.08 + wDirt * 0.10, 0.12, 0.56);
               vec3 detailed = mix(satBase, hueMatched, hueAmt) * rel;
-              float patchWeight = clamp(wDry * 0.06 + wDirt * 0.08 + wForest * 0.06, 0.0, 0.10);
-              detailed = mix(detailed, detRgb * clamp(satLuma / detMean, 0.84, 1.16), patchWeight);
-              sampledDiffuseColor.rgb = max(mix(satBase, detailed, detailFade * landMask * 0.74), vec3(0.03));
+              float patchWeight = clamp(wDry * 0.08 + wDirt * 0.10 + wForest * 0.46, 0.0, 0.48);
+              detailed = mix(detailed, detRgb * clamp(satLuma / detMean, 0.72, 1.12), patchWeight);
+              sampledDiffuseColor.rgb = max(mix(satBase, detailed, detailFade * landMask * clamp(0.76 + wForest * 0.20, 0.76, 0.94)), vec3(0.03));
             }
           }
           `
@@ -323,25 +323,20 @@ export function createTerrainMaterial(
           ${
             hasForest
               ? `
-          // Per-chunk R8 forest density blending (under-canopy litter near player + crown relief far away)
+          // Per-chunk R8 forest density blending (under-canopy rich humus & litter near player + crown relief far away)
           if (fDen > 0.06) {
             float fSmooth = smoothstep(0.08, 0.72, fDen);
             float coniferMix = smoothstep(0.32, 0.62, altRatio);
 
-            // Near/mid forest floor needle & leaf litter (skip legacy repeating map when groundDetail is active)
-            ${
-              hasDetail
-                ? ''
-                : `
+            // Near/mid forest floor needle & leaf litter (accentuates rich soil alongside groundDetail)
             vec3 floorTex = texture2D(uForestFloorMap, vTerrainWorldPos.xz * 0.075).rgb;
-            vec3 litterTint = mix(vec3(1.05, 0.96, 0.84), vec3(0.76, 0.84, 0.72), coniferMix);
+            vec3 litterTint = mix(vec3(0.96, 0.84, 0.70), vec3(0.74, 0.80, 0.68), coniferMix);
             vec3 forestGround = floorTex * litterTint;
-            float nearFloorBlend = fSmooth * 0.72 * (1.0 - smoothstep(uForestMidRadiusM * 0.65, uForestMidRadiusM * 1.05, camDist));
+            float nearFloorBlend = fSmooth * ${hasDetail ? '0.38' : '0.72'} * (1.0 - smoothstep(uForestMidRadiusM * 0.65, uForestMidRadiusM * 1.05, camDist));
             sampledDiffuseColor.rgb = mix(sampledDiffuseColor.rgb, forestGround, nearFloorBlend);
-            `
-            }
-            // Under-canopy ground darkening (acts as forest-wide soft occlusion)
-            sampledDiffuseColor.rgb *= mix(1.0, 0.72, fSmooth * (1.0 - smoothstep(uForestMidRadiusM * 0.75, uForestMidRadiusM * 1.15, camDist)));
+            // Rich damp humus soil darkening with subtle canopy sun-dapple breakup
+            float dapple = 0.88 + 0.24 * gdNoise(vTerrainWorldPos.xz * 0.11 + vec2(3.7, 9.1));
+            sampledDiffuseColor.rgb *= mix(1.0, clamp(0.64 * dapple, 0.52, 0.84), fSmooth * (1.0 - smoothstep(uForestMidRadiusM * 0.75, uForestMidRadiusM * 1.15, camDist)));
 
             // Far canopy crown relief: strict open-land gate, anti-tiled, mean-normalized, fades beyond ~1200 m
             float farCanopyStart = max(240.0, uForestMidRadiusM * 0.58);

@@ -62,6 +62,11 @@ export class GameClock {
     this.date = new Date(date.getFullYear(), date.getMonth(), date.getDate());
   }
 
+  setScaleIndex(index: number): void {
+    this.scaleIndex = Math.max(0, Math.min(TIME_SCALES.length - 1, Math.round(index)));
+    if (this.scaleIndex > 0) this.lastActiveScaleIndex = this.scaleIndex;
+  }
+
   stepScale(dir: -1 | 1): number {
     this.scaleIndex = Math.max(0, Math.min(TIME_SCALES.length - 1, this.scaleIndex + dir));
     if (this.scaleIndex > 0) this.lastActiveScaleIndex = this.scaleIndex;

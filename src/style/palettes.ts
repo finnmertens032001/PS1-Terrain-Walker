@@ -132,6 +132,49 @@ export const WOOD_PALETTE: ReadonlyArray<RGB> = [
   [42, 34, 24],
 ];
 
+/**
+ * Extended PS1/early-2000s foliage palette covering dark spruce, blue-pine,
+ * warm oak olive, bright sage/yellow-green birch, heather/berry tones, and inner branch bark.
+ */
+export const FOLIAGE_RICH_PALETTE: ReadonlyArray<RGB> = [
+  ...TREE_FOLIAGE_PALETTE,
+  [24, 38, 22], // deep shaded spruce
+  [32, 52, 32], // cool blue-pine
+  [44, 68, 38], // mid pine
+  [58, 78, 34], // warm oak mid
+  [74, 86, 36], // oak sunlit olive
+  [92, 108, 48], // birch sage highlight
+  [114, 122, 56], // sunlit birch tip
+  [84, 72, 36], // warm russet-olive oak accent
+  [58, 42, 30], // dark inner branch bark
+  [82, 56, 38], // warm pine inner branch
+  [138, 134, 122], // pale birch inner twig
+  [72, 42, 56], // muted heather / bilberry accent
+  [110, 98, 56], // dry grass / reed plume tip
+];
+
+/** White papery birch bark with dark horizontal lenticels and fissured base. */
+export const BIRCH_BARK_PALETTE: ReadonlyArray<RGB> = [
+  [24, 22, 20],
+  [46, 42, 38],
+  [82, 78, 70],
+  [120, 116, 106],
+  [152, 148, 136],
+  [174, 170, 158],
+  [192, 188, 176],
+];
+
+/** Scots / red pine bark: dark fissured base grading into warm russet-ochre flaky plates. */
+export const PINE_BARK_PALETTE: ReadonlyArray<RGB> = [
+  [28, 22, 18],
+  [48, 34, 24],
+  [72, 46, 32],
+  [96, 56, 36],
+  [122, 72, 44],
+  [140, 88, 54],
+  [64, 52, 42],
+];
+
 export interface TimeOfDayPalette {
   skyTop: number;
   skyHorizon: number;

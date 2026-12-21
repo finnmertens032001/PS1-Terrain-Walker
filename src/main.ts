@@ -48,6 +48,21 @@ import {
 import { PreviewScreen } from './previewScreen/previewScreen';
 import type { PickedSpawn } from './previewScreen/dioramaBuilder';
 import type { WorldData } from './worldBake/types';
+import {
+  RESOLUTION_MAP,
+  loadOptions,
+  saveGameSlot,
+  saveOptions,
+} from './game/saveManager';
+import type {
+  GameMode,
+  OptionsData,
+  SaveSlotData,
+  WorldGenOptions,
+} from './game/types';
+import { SurvivalSystem } from './survival/survivalSystem';
+import { SurvivalUi } from './survival/survivalUi';
+import { MenuSystem } from './ui/menuSystem';
 
 const isSoftwareGl = (() => {
   const gl = document.createElement('canvas').getContext('webgl2');
@@ -63,7 +78,8 @@ renderer.setPixelRatio(1);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.NoToneMapping;
 renderer.shadowMap.enabled = false;
-document.getElementById('canvas-root')!.appendChild(renderer.domElement);
+const canvasRoot = document.getElementById('canvas-root')!;
+canvasRoot.appendChild(renderer.domElement);
 const hudRoot = document.getElementById('hud-root')!;
 
 const scene = new THREE.Scene();
@@ -130,8 +146,14 @@ const qualityGuard = new QualityGuard(
 
 const params = new URLSearchParams(window.location.search);
 const legacyMode = params.get('mode') === 'legacy';
-let mode: 'terrain' | 'diorama' = params.get('scene') === 'diorama' ? 'diorama' : 'terrain';
+const directDiorama = params.get('scene') === 'diorama';
+let mode: 'terrain' | 'diorama' = directDiorama ? 'diorama' : 'terrain';
 let boundedActive = false;
+let activeGameMode: GameMode = 'free';
+let activeWorldName = 'Carpathian Ridge';
+let activeWorldGenOptions: WorldGenOptions | null = null;
+let worldSpawnPoint: PickedSpawn | null = null;
+let currentPreviewContainer: HTMLElement | null = null;
 let bakeAbort: AbortController | null = null;
 let fpsVisible = true;
 let startupGuardUntilMs = performance.now() + 10_000;
@@ -172,12 +194,37 @@ const cellWorld = new CellWorldManager(
     forestFloor: tex.ground.forestFloor,
     foliage: tex.foliage,
     bark: tex.bark,
+    barks: tex.barks,
   },
   sharedUniforms,
 );
 const preview = new PreviewScreen(document.body, lowRes.width / lowRes.height, {
   onLoadCoords: (lat, lon, forceRebake) => startBoundedWorld(lat, lon, forceRebake),
-  onEnterWorld: (bakedWorld, spawn) => enterBoundedWorld(bakedWorld, spawn),
+  onEnterWorld: (bakedWorld, spawn) => {
+    if (activeWorldGenOptions) enterBoundedWorld(bakedWorld, spawn, activeWorldGenOptions);
+  },
+  onStateChange: () => menu?.syncPreviewPanel(),
+});
+
+const survival = new SurvivalSystem({
+  onPlayHurtSound: () => audio.playFootstep('rock', true),
+});
+const survivalUi = new SurvivalUi(document.body, survival, {
+  onOpenMenu: () => openGameMenu(),
+  onInventoryToggle: () => syncControlsEnabled(),
+  onRespawn: () => {
+    const sp = worldSpawnPoint ?? {
+      wx: 0,
+      wy: cellWorld.heightAt(0, 0) ?? 100,
+      wz: 0,
+      lat: origin.lat,
+      lon: origin.lon,
+    };
+    const gy = (cellWorld.heightAt(sp.wx, sp.wz) ?? sp.wy) + CONFIG.PLAYER_EYE_HEIGHT_M;
+    survival.respawn(sp.wx, gy, sp.wz, player);
+    syncControlsEnabled();
+  },
+  onExitToMainMenu: () => openGameMenu(),
 });
 
 const SHADOW_ORDER: ShadowMode[] = ['OFF', 'BLOB', 'REAL'];
@@ -265,6 +312,7 @@ const hud = new HudOverlay(hudRoot, {
     hud.setBuildings3dLabel(CONFIG.ENABLE_OSM_BUILDINGS_3D);
     world.applyOsmVisibilityFlags();
   },
+  onOpenMenu: () => openGameMenu(),
 });
 
 const tuning = new TuningPanel(hudRoot, CONFIG, tuningState, {
@@ -336,16 +384,115 @@ function setMode(next: 'terrain' | 'diorama'): void {
   document.body.dataset.mode = mode;
 }
 
+function applyOptionsToRuntime(opts: OptionsData): void {
+  saveOptions(opts);
+  const res = RESOLUTION_MAP[opts.internalRes];
+  CONFIG.INTERNAL_W = res.w;
+  CONFIG.INTERNAL_H = res.h;
+  lowRes.resize(res.w, res.h);
+  sharedUniforms.uResolution.value.set(res.w, res.h);
+
+  CONFIG.ENABLE_VERTEX_SNAP = opts.vertexSnap;
+  CONFIG.ENABLE_AFFINE_WARP = opts.affineWarp;
+  sharedUniforms.uSnapEnabled.value = opts.vertexSnap ? 1.0 : 0.0;
+  sharedUniforms.uAffineEnabled.value = opts.affineWarp ? 1.0 : 0.0;
+
+  CONFIG.DITHER_STRENGTH = opts.ditherStrength;
+  CONFIG.QUANTIZE_BITS = opts.quantizeBits;
+  CONFIG.FOG_DENSITY = opts.fogDensity;
+  CONFIG.SHADOW_MODE = opts.shadowMode;
+  CONFIG.ENABLE_AUTO_QUALITY = opts.autoQuality;
+  CONFIG.ENABLE_AUDIO = opts.audioEnabled;
+  CONFIG.AUDIO_VOLUME = opts.audioVolume;
+  CONFIG.ENABLE_HEAD_BOB = opts.headBob;
+  CONFIG.ENABLE_TREE_COLLISION = opts.enableTreeCollision;
+  CONFIG.ENABLE_OSM_ROADS_3D = opts.enableOsmRoads3d;
+  CONFIG.ENABLE_OSM_BUILDINGS_3D = opts.enableOsmBuildings3d;
+
+  controls.sensitivity = 0.0022 * opts.mouseSensitivity;
+  audio.setEnabled(opts.audioEnabled);
+  audio.setVolume(opts.audioVolume);
+  lightPool.configureShadows(CONFIG, isSoftwareGl);
+  post.updateConfig(CONFIG);
+  world.applyOsmVisibilityFlags();
+
+  hud.setSnapLabel(CONFIG.ENABLE_VERTEX_SNAP);
+  hud.setShadowModeLabel(CONFIG.SHADOW_MODE);
+  hud.setBobLabel(CONFIG.ENABLE_HEAD_BOB);
+  hud.setAudioLabel(CONFIG.ENABLE_AUDIO);
+  hud.setAutoQualityLabel(CONFIG.ENABLE_AUTO_QUALITY);
+  hud.setRoads3dLabel(CONFIG.ENABLE_OSM_ROADS_3D);
+  hud.setBuildings3dLabel(CONFIG.ENABLE_OSM_BUILDINGS_3D);
+  handleResize();
+}
+
+function applyWorldGenOptions(opts: WorldGenOptions): void {
+  activeWorldGenOptions = { ...opts };
+  activeWorldName = opts.worldName || 'Untitled World';
+  activeGameMode = opts.gameMode;
+
+  CONFIG.ENABLE_RELIEF_BOOST = opts.reliefScale > 1.01;
+  CONFIG.RELIEF_BOOST_SCALE = opts.reliefScale;
+  CONFIG.FOREST_DENSITY_SCALE = opts.forestDensityScale;
+  CONFIG.ENABLE_NATURALIZE = opts.enableNaturalize;
+  CONFIG.ENABLE_NATURALIZE_FARMLAND = opts.enableNaturalizeFarmland;
+  CONFIG.ENABLE_WATER_CARVING = opts.enableWaterCarving;
+  CONFIG.ENABLE_RIVER_CARVING = opts.enableWaterCarving;
+  CONFIG.ENABLE_WATER_3D = opts.enableWater3d;
+  CONFIG.ENABLE_OSM_ROADS_3D = opts.enableOsmRoads3d;
+  CONFIG.ENABLE_OSM_BUILDINGS_3D = opts.enableOsmBuildings3d;
+  CONFIG.ENABLE_TREE_COLLISION = opts.enableTreeCollision;
+
+  world.clock.setTime(opts.startHour);
+  world.clock.setScaleIndex(opts.timeScaleIndex);
+  world.weather.setCoverageOverride(opts.cloudCoverage);
+  world.applyForestConfig();
+  world.applyOsmVisibilityFlags();
+
+  hud.setCarveLabel(CONFIG.ENABLE_WATER_CARVING && CONFIG.ENABLE_RIVER_CARVING);
+  hud.setWater3dLabel(CONFIG.ENABLE_WATER_3D);
+  hud.setNaturalizeLabel(CONFIG.ENABLE_NATURALIZE);
+  hud.setRoads3dLabel(CONFIG.ENABLE_OSM_ROADS_3D);
+  hud.setBuildings3dLabel(CONFIG.ENABLE_OSM_BUILDINGS_3D);
+}
+
+function syncControlsEnabled(): void {
+  const blocked =
+    menu.isOpen() ||
+    preview.isActive ||
+    loadingOverlay.isActive() ||
+    (activeGameMode === 'survival' && (survivalUi.isInventoryOpen() || survival.isDead));
+  controls.enabled = !blocked;
+  if (blocked) {
+    controls.clearInputs();
+  }
+}
+
+function hasActiveWorldSession(): boolean {
+  return boundedActive || legacyMode || mode === 'diorama';
+}
+
+function openGameMenu(): void {
+  if (loadingOverlay.isActive()) return;
+  if (survivalUi.isInventoryOpen()) survivalUi.closeInventory(true);
+  if (document.pointerLockElement) document.exitPointerLock?.();
+  menu.openPauseMenu();
+  syncControlsEnabled();
+}
+
+function resumeActiveGame(): void {
+  if (!hasActiveWorldSession()) return;
+  menu.showScreen('hidden');
+  hud.setVisible(activeGameMode === 'free');
+  survivalUi.setVisible(activeGameMode === 'survival');
+  syncControlsEnabled();
+}
+
 function startBoundedWorld(lat: number, lon: number, forceRebake: boolean): void {
   bakeAbort?.abort();
   bakeAbort = new AbortController();
   const signal = bakeAbort.signal;
   if (document.pointerLockElement) document.exitPointerLock?.();
-  boundedActive = false;
-  chunkManager.setVisible(false);
-  cellWorld.setVisible(false);
-  world.setTerrainMode(false);
-  testScene.setVisible(false);
   preview.showLoading(lat, lon);
   hud.setCoordInputValue(`${lat.toFixed(6)}, ${lon.toFixed(6)}`);
 
@@ -366,13 +513,39 @@ function startBoundedWorld(lat: number, lon: number, forceRebake: boolean): void
     .catch((err) => {
       if (signal.aborted || disposed) return;
       hud.setError(`Bake failed: ${err instanceof Error ? err.message : String(err)}`);
+      preview.showIdle();
     });
 }
 
-function enterBoundedWorld(bakedWorld: WorldData, spawn: PickedSpawn): void {
+function enterBoundedWorld(
+  bakedWorld: WorldData,
+  spawn: PickedSpawn,
+  opts: WorldGenOptions = activeWorldGenOptions ?? {
+    worldName: activeWorldName,
+    lat: bakedWorld.center.lat,
+    lon: bakedWorld.center.lon,
+    gameMode: activeGameMode,
+    startHour: CONFIG.DEFAULT_START_HOUR,
+    timeScaleIndex: CONFIG.DEFAULT_TIME_SCALE_INDEX,
+    reliefScale: CONFIG.ENABLE_RELIEF_BOOST ? CONFIG.RELIEF_BOOST_SCALE : 1.0,
+    forestDensityScale: CONFIG.FOREST_DENSITY_SCALE,
+    enableNaturalize: CONFIG.ENABLE_NATURALIZE,
+    enableNaturalizeFarmland: CONFIG.ENABLE_NATURALIZE_FARMLAND,
+    enableWaterCarving: CONFIG.ENABLE_WATER_CARVING,
+    enableWater3d: CONFIG.ENABLE_WATER_3D,
+    enableOsmRoads3d: CONFIG.ENABLE_OSM_ROADS_3D,
+    enableOsmBuildings3d: CONFIG.ENABLE_OSM_BUILDINGS_3D,
+    enableTreeCollision: CONFIG.ENABLE_TREE_COLLISION,
+    cloudCoverage: -1,
+  },
+  restoreSave?: SaveSlotData,
+): void {
+  applyWorldGenOptions(opts);
   origin = bakedWorld.origin;
   boundedActive = true;
+  interiorActive = false;
   mode = 'terrain';
+  worldSpawnPoint = spawn;
   world.resetForOrigin();
   chunkManager.setVisible(false);
   testScene.setVisible(false);
@@ -380,21 +553,144 @@ function enterBoundedWorld(bakedWorld: WorldData, spawn: PickedSpawn): void {
   cellWorld.setVisible(true);
   world.setTerrainMode(true);
   preview.hide();
-  player.x = spawn.wx;
-  player.z = spawn.wz;
-  player.y = (cellWorld.heightAt(spawn.wx, spawn.wz) ?? spawn.wy) + CONFIG.PLAYER_EYE_HEIGHT_M;
+  menu.showScreen('hidden');
+
+  if (restoreSave) {
+    player.x = restoreSave.player.x;
+    player.y = restoreSave.player.y;
+    player.z = restoreSave.player.z;
+    player.inCave = restoreSave.player.inCave;
+    player.caveDepthM = restoreSave.player.caveDepthM;
+    controls.yaw = restoreSave.player.yaw;
+    controls.pitch = restoreSave.player.pitch;
+    controls.flyMode = opts.gameMode === 'free' ? restoreSave.player.flyMode : false;
+    world.clock.setTime(restoreSave.clockHour);
+    world.clock.setScaleIndex(restoreSave.clockScaleIndex);
+    if (restoreSave.clockDateIso) {
+      const d = new Date(restoreSave.clockDateIso);
+      if (!Number.isNaN(d.getTime())) world.clock.setDate(d);
+    }
+  } else {
+    player.x = spawn.wx;
+    player.z = spawn.wz;
+    player.y = (cellWorld.heightAt(spawn.wx, spawn.wz) ?? spawn.wy) + CONFIG.PLAYER_EYE_HEIGHT_M;
+    player.inCave = false;
+    player.caveDepthM = 0;
+    controls.pitch = -0.05;
+    controls.yaw = 0.4;
+    controls.flyMode = false;
+  }
+
   player.vy = 0;
   player.grounded = true;
   player.waitingForTerrain = false;
-  player.inCave = false;
-  player.caveDepthM = 0;
   caveAtmosphere.reset();
-  controls.pitch = -0.05;
-  controls.yaw = 0.4;
+
+  const isSurvival = activeGameMode === 'survival';
+  controls.allowFly = !isSurvival;
+  if (isSurvival) {
+    if (restoreSave?.survival) survival.importState(restoreSave.survival);
+    else survival.resetNewGame();
+  }
+  survivalUi.setVisible(isSurvival);
+  hud.setVisible(!isSurvival);
+  if (isSurvival) tuning.setOpen(false);
+
   hud.setWaiting(false);
   hud.setModeLabel(true);
   hud.setCoordInputValue(`${spawn.lat.toFixed(6)}, ${spawn.lon.toFixed(6)}`);
   document.body.dataset.mode = 'terrain';
+  document.body.dataset.gamemode = activeGameMode;
+  syncControlsEnabled();
+}
+
+function loadSavedGame(slot: SaveSlotData): void {
+  bakeAbort?.abort();
+  bakeAbort = new AbortController();
+  const signal = bakeAbort.signal;
+  const opts = slot.worldOptions;
+
+  menu.showScreen('hidden');
+  void loadingOverlay.runTransition(`LOADING ${slot.worldName.toUpperCase()}`, '#e8be78', async () => {
+    const { world: bakedWorld } = await loadOrBakeWorld({
+      lat: slot.lat,
+      lon: slot.lon,
+      gridSize: 5,
+      zoom: CONFIG.CHUNK_ZOOM,
+      forceRebake: false,
+      config: CONFIG,
+      signal,
+    });
+    if (signal.aborted || disposed) return;
+    const spawn: PickedSpawn = {
+      wx: slot.player.x,
+      wy: slot.player.y - CONFIG.PLAYER_EYE_HEIGHT_M,
+      wz: slot.player.z,
+      lat: slot.lat,
+      lon: slot.lon,
+    };
+    enterBoundedWorld(bakedWorld, spawn, opts, slot);
+  });
+}
+
+function saveCurrentGame(id: string, name: string): { ok: boolean; error?: string } {
+  if (!hasActiveWorldSession()) {
+    return { ok: false, error: 'Start or load a world first.' };
+  }
+  const clk = world.clock.getState();
+  const ll = worldToLatLon(player.x, player.z, origin);
+  const worldOpts: WorldGenOptions = activeWorldGenOptions
+    ? { ...activeWorldGenOptions, worldName: name }
+    : {
+        worldName: name,
+        lat: origin.lat,
+        lon: origin.lon,
+        gameMode: activeGameMode,
+        startHour: clk.hour,
+        timeScaleIndex: clk.scaleIndex,
+        reliefScale: CONFIG.ENABLE_RELIEF_BOOST ? CONFIG.RELIEF_BOOST_SCALE : 1.0,
+        forestDensityScale: CONFIG.FOREST_DENSITY_SCALE,
+        enableNaturalize: CONFIG.ENABLE_NATURALIZE,
+        enableNaturalizeFarmland: CONFIG.ENABLE_NATURALIZE_FARMLAND,
+        enableWaterCarving: CONFIG.ENABLE_WATER_CARVING,
+        enableWater3d: CONFIG.ENABLE_WATER_3D,
+        enableOsmRoads3d: CONFIG.ENABLE_OSM_ROADS_3D,
+        enableOsmBuildings3d: CONFIG.ENABLE_OSM_BUILDINGS_3D,
+        enableTreeCollision: CONFIG.ENABLE_TREE_COLLISION,
+        cloudCoverage: tuningState.cloudCoverageOverride,
+      };
+  activeWorldName = name;
+  activeWorldGenOptions = worldOpts;
+
+  const slot: SaveSlotData = {
+    id,
+    worldName: name,
+    gameMode: activeGameMode,
+    lat: origin.lat,
+    lon: origin.lon,
+    savedAt: Date.now(),
+    clockHour: clk.hour,
+    clockDateIso: clk.formattedDate,
+    clockScaleIndex: clk.scaleIndex,
+    player: {
+      x: player.x,
+      y: player.y,
+      z: player.z,
+      yaw: controls.yaw,
+      pitch: controls.pitch,
+      flyMode: controls.flyMode,
+      inCave: Boolean(player.inCave),
+      caveDepthM: player.caveDepthM ?? 0,
+    },
+    worldOptions: worldOpts,
+    survival: activeGameMode === 'survival' ? survival.exportState() : undefined,
+  };
+  const res = saveGameSlot(slot);
+  if (res.ok) {
+    if (activeGameMode === 'survival') survival.showToast(`Saved "${name}"`, 2.2);
+    else hud.setStatus(`Saved "${name}" (${ll.lat.toFixed(4)}, ${ll.lon.toFixed(4)})`);
+  }
+  return res;
 }
 
 function loadLocation(raw: string): void {
@@ -449,12 +745,36 @@ controls.onToggle('fps', () => { fpsVisible = !fpsVisible; hud.setPerfVisible(fp
 controls.onToggle('pause', () => world.clock.togglePause());
 controls.onToggle('timeDown', () => world.clock.stepScale(-1));
 controls.onToggle('timeUp', () => world.clock.stepScale(1));
-controls.onToggle('tuning', () => tuning.toggle());
+controls.onToggle('tuning', () => { if (activeGameMode === 'free') tuning.toggle(); });
 controls.onToggle('mute', toggleAudio);
 controls.onToggle('naturalize', toggleNaturalize);
-controls.onToggle('debug', () => hud.setDebugActive(tileDebug.toggle()));
-controls.onToggle('mode', () => setMode(mode === 'terrain' ? 'diorama' : 'terrain'));
-controls.onToggle('hud', () => hud.toggleCollapsed());
+controls.onToggle('debug', () => { if (activeGameMode === 'free') hud.setDebugActive(tileDebug.toggle()); });
+controls.onToggle('mode', () => { if (activeGameMode === 'free') setMode(mode === 'terrain' ? 'diorama' : 'terrain'); });
+controls.onToggle('hud', () => { if (activeGameMode === 'free') hud.toggleCollapsed(); });
+controls.onToggle('inventory', () => {
+  if (activeGameMode === 'survival' && !menu.isOpen() && hasActiveWorldSession()) {
+    survivalUi.toggleInventory();
+    syncControlsEnabled();
+  }
+});
+controls.onToggle('menu', () => {
+  if (activeGameMode === 'survival' && survivalUi.isInventoryOpen()) {
+    survivalUi.closeInventory();
+    syncControlsEnabled();
+    return;
+  }
+  if (menu.isOpen()) {
+    if (menu.getCurrentScreen() !== 'main') {
+      menu.showScreen('main');
+    } else if (hasActiveWorldSession()) {
+      resumeActiveGame();
+    }
+    return;
+  }
+  if (hasActiveWorldSession()) {
+    openGameMenu();
+  }
+});
 
 const DEBUG_VIEW_LABELS = [
   'Normal',
@@ -666,21 +986,87 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'KeyL') {
     const on = interiorActive ? interiorScene.toggleLantern() : caveAtmosphere.toggleLantern();
     hud.setStatus(on ? 'Cave lantern ON [L]' : 'Cave lantern OFF [L]');
+  } else if (activeGameMode === 'survival' && !menu.isOpen() && !survivalUi.isInventoryOpen() && e.code.startsWith('Digit')) {
+    const num = Number(e.code.slice(5));
+    if (num >= 1 && num <= 9) {
+      survival.selectHotbarSlot(num - 1);
+      survivalUi.renderHudNow();
+    }
   }
 });
 
+const onSurvivalWheel = (e: WheelEvent) => {
+  if (
+    activeGameMode !== 'survival' ||
+    menu.isOpen() ||
+    survivalUi.isInventoryOpen() ||
+    survival.isDead ||
+    !hasActiveWorldSession()
+  ) {
+    return;
+  }
+  survival.cycleHotbarSlot(e.deltaY > 0 ? 1 : -1);
+  survivalUi.renderHudNow();
+};
+window.addEventListener('wheel', onSurvivalWheel, { passive: true });
+
 function handleResize(): void {
-  renderer.setSize(Math.max(1, window.innerWidth), Math.max(1, window.innerHeight), true);
+  const w = currentPreviewContainer
+    ? Math.max(160, currentPreviewContainer.clientWidth)
+    : Math.max(1, window.innerWidth);
+  const h = currentPreviewContainer
+    ? Math.max(90, currentPreviewContainer.clientHeight)
+    : Math.max(1, window.innerHeight);
+  renderer.setSize(w, h, true);
   camera.aspect = lowRes.width / lowRes.height;
   camera.updateProjectionMatrix();
   preview.setAspect(lowRes.width / lowRes.height);
 }
 window.addEventListener('resize', handleResize);
+
+const savedOptions = loadOptions();
+const menu = new MenuSystem(document.body, preview, savedOptions, {
+  onResumeGame: () => resumeActiveGame(),
+  onGeneratePreview: (lat, lon, forceRebake, opts) => {
+    activeWorldGenOptions = { ...opts };
+    startBoundedWorld(lat, lon, forceRebake);
+  },
+  onEnterNewWorld: (bakedWorld, spawn, opts) => {
+    enterBoundedWorld(bakedWorld, spawn, opts);
+  },
+  onLoadSave: (slot) => loadSavedGame(slot),
+  onSaveToSlot: (id, name) => saveCurrentGame(id, name),
+  onOptionsChanged: (opts) => applyOptionsToRuntime(opts),
+  onMountRendererToPreview: (previewContainer) => {
+    currentPreviewContainer = previewContainer;
+    if (previewContainer) {
+      previewContainer.prepend(renderer.domElement);
+      renderer.domElement.className = 'h-full w-full block';
+    } else {
+      canvasRoot.appendChild(renderer.domElement);
+      renderer.domElement.className = '';
+    }
+    requestAnimationFrame(() => handleResize());
+  },
+  getActiveWorldSummary: () => {
+    if (!hasActiveWorldSession()) return null;
+    const clk = world.clock.getState();
+    const ll = worldToLatLon(player.x, player.z, origin);
+    return {
+      worldName: activeWorldName,
+      gameMode: activeGameMode,
+      lat: ll.lat,
+      lon: ll.lon,
+      formattedTime: clk.formattedTime,
+      formattedDate: clk.formattedDate,
+    };
+  },
+});
+
+applyOptionsToRuntime(savedOptions);
 handleResize();
 
 hud.setCoordInputValue(`${CONFIG.DEFAULT_LAT.toFixed(6)}, ${CONFIG.DEFAULT_LON.toFixed(6)}`);
-hud.setSnapLabel(CONFIG.ENABLE_VERTEX_SNAP);
-hud.setShadowModeLabel(CONFIG.SHADOW_MODE);
 hud.setCarveLabel(CONFIG.ENABLE_WATER_CARVING && CONFIG.ENABLE_RIVER_CARVING);
 hud.setWater3dLabel(CONFIG.ENABLE_WATER_3D);
 if (params.get('waterdebug') === '1') {
@@ -688,17 +1074,19 @@ if (params.get('waterdebug') === '1') {
   hud.setWaterDebugActive(true);
 }
 hud.setNaturalizeLabel(CONFIG.ENABLE_NATURALIZE);
-hud.setRoads3dLabel(CONFIG.ENABLE_OSM_ROADS_3D);
-hud.setBuildings3dLabel(CONFIG.ENABLE_OSM_BUILDINGS_3D);
-hud.setBobLabel(CONFIG.ENABLE_HEAD_BOB);
-hud.setAudioLabel(CONFIG.ENABLE_AUDIO);
-hud.setAutoQualityLabel(CONFIG.ENABLE_AUTO_QUALITY);
 hud.setDebugViewLabel(debugViewMode, DEBUG_VIEW_LABELS[debugViewMode]);
-if (legacyMode || mode === 'diorama') {
+
+if (legacyMode || directDiorama) {
+  menu.showScreen('hidden');
+  hud.setVisible(true);
   if (mode === 'terrain') chunkManager.setOrigin(origin);
   setMode(mode);
+  syncControlsEnabled();
 } else {
-  startBoundedWorld(CONFIG.DEFAULT_LAT, CONFIG.DEFAULT_LON, false);
+  hud.setVisible(false);
+  survivalUi.setVisible(false);
+  menu.showScreen('main');
+  syncControlsEnabled();
 }
 
 let rafId = 0;
@@ -737,7 +1125,15 @@ const _forestEnv: ForestCollisionEnv = {
 };
 const _boundedSampler = {
   heightAt: (wx: number, wz: number) => cellWorld.heightAt(wx, wz),
-  normalAt: (wx: number, wz: number) => cellWorld.normalAt(wx, wz),
+  normalAt: (wx: number, wz: number, out?: { x: number; y: number; z: number }) => {
+    const n = cellWorld.normalAt(wx, wz);
+    if (out) {
+      out.x = n.nx;
+      out.y = n.ny;
+      out.z = n.nz;
+    }
+    return true;
+  },
 } as unknown as HeightSampler;
 
 function tick(): void {
@@ -750,14 +1146,34 @@ function tick(): void {
   smoothedFps = smoothedFps * 0.9 + (1 / dt) * 0.1;
 
   if (preview.isActive) {
+    if (currentPreviewContainer) {
+      const cw = Math.max(160, currentPreviewContainer.clientWidth);
+      const ch = Math.max(90, currentPreviewContainer.clientHeight);
+      if (renderer.domElement.width !== cw || renderer.domElement.height !== ch) {
+        renderer.setSize(cw, ch, true);
+      }
+    }
     preview.render(renderer, lowRes, post, elapsed);
     if (isSoftwareGl) afterDraw(tick);
     else rafId = requestAnimationFrame(tick);
     return;
   }
 
+  if (!hasActiveWorldSession()) {
+    renderer.setRenderTarget(lowRes.target);
+    renderer.setClearColor(0x0d0c0a, 1);
+    renderer.clear();
+    post.setFrameExposure(1.0);
+    post.render(renderer, renderer.domElement.width, renderer.domElement.height);
+    if (isSoftwareGl) afterDraw(tick);
+    else rafId = requestAnimationFrame(tick);
+    return;
+  }
+
+  const simPaused = menu.isOpen() || (activeGameMode === 'survival' && survivalUi.isInventoryOpen());
+
   if (interiorActive) {
-    if (!loadingOverlay.isActive()) {
+    if (!loadingOverlay.isActive() && !simPaused) {
       const intCol = interiorScene.getCollision();
       if (intCol) {
         stepPlayerInCaves(
@@ -784,6 +1200,13 @@ function tick(): void {
       if (exCheck.exit && exitCooldownSec <= 0) {
         exitInteriorViaDoor(exCheck.exit.kind);
       }
+      if (activeGameMode === 'survival') {
+        survival.update(dt, player, controls);
+        const ll = worldToLatLon(player.x, player.z, origin);
+        survivalUi.setWorldInfo(activeWorldName, ll.lat, ll.lon, player.y, 'CAVERN');
+        survivalUi.renderHudNow();
+        if (survival.isDead) syncControlsEnabled();
+      }
     }
     _playerVec.set(player.x, player.y + (player.bobOffsetY ?? 0), player.z);
     camera.position.copy(_playerVec);
@@ -792,7 +1215,7 @@ function tick(): void {
     sharedUniforms.uCameraPos.value.copy(_playerVec);
     lastInteriorStats = interiorScene.update(dt, elapsed, player.x, player.y, player.z, camera);
     audio.update(dt, 0, 0, 9999, 1.0);
-    if (player.stepEvent && !loadingOverlay.isActive()) audio.playFootstep('rock', controls.input.run);
+    if (player.stepEvent && !loadingOverlay.isActive() && !simPaused) audio.playFootstep('rock', controls.input.run);
 
     post.setTime(elapsed);
     post.setFrameExposure(1.0 * CONFIG.EXPOSURE_LIFT);
@@ -828,7 +1251,7 @@ function tick(): void {
   let borderFade = 0;
   if (mode === 'terrain') {
     if (boundedActive) {
-      if (!loadingOverlay.isActive()) {
+      if (!loadingOverlay.isActive() && !simPaused) {
         stepPlayer(
           player,
           controls,
@@ -859,7 +1282,7 @@ function tick(): void {
         }
       }
       hud.setWaiting(false);
-    } else {
+    } else if (!simPaused) {
       stepPlayer(player, controls, sampler, CONFIG, dt, undefined, _forestEnv);
       chunkManager.update(player.x, player.z);
       chunkManager.pumpRebuilds(2, 4.0);
@@ -873,7 +1296,7 @@ function tick(): void {
         }
       }
     }
-  } else {
+  } else if (!simPaused) {
     stepPlayer(player, controls, sampler, CONFIG, dt, 0);
     testScene.update(elapsed);
   }
@@ -937,15 +1360,24 @@ function tick(): void {
   sharedUniforms.uCloudCoverage.value = wf.weather.cloudCoverage;
   sharedUniforms.uCloudShadowsOn.value = CONFIG.ENABLE_CLOUDS && CONFIG.ENABLE_CLOUD_SHADOWS ? 1.0 : 0.0;
 
+  const activeLampAnchors = mode === 'terrain' ? world.getLampAnchors() : [];
   lightPool.update(
     _playerVec,
     world.sky.getSunDirection(),
-    mode === 'terrain' ? world.getLampAnchors() : [],
+    activeLampAnchors,
     wf.celestial.lampFactor,
     wf.celestial.nightFactor,
     CONFIG,
   );
   audio.update(dt, wf.weather.windSpeed, wf.celestial.nightFactor, wf.waterDistM, caveAtmos.darkness);
+
+  if (activeGameMode === 'survival' && !menu.isOpen() && !survivalUi.isInventoryOpen()) {
+    survival.update(dt, player, controls);
+    const ll = worldToLatLon(player.x, player.z, origin);
+    survivalUi.setWorldInfo(activeWorldName, ll.lat, ll.lon, player.y, `${wf.clock.formattedDate} ${wf.clock.formattedTime}`);
+    survivalUi.renderHudNow();
+    if (survival.isDead) syncControlsEnabled();
+  }
   if (player.stepEvent) {
     const surf: FootstepSurface =
       mode === 'diorama' ? 'asphalt' : player.inCave || player.slopeDeg > 28 ? 'rock' : 'grass';
@@ -1047,10 +1479,12 @@ window.addEventListener('beforeunload', () => {
   window.removeEventListener('resize', handleResize);
   window.removeEventListener('pointerdown', unlockAudio);
   window.removeEventListener('keydown', unlockAudio);
+  window.removeEventListener('wheel', onSurvivalWheel);
   bakeAbort?.abort();
   controls.dispose(); world.dispose(); lightPool.dispose(); chunkManager.dispose();
   cellWorld.dispose(); preview.dispose(); caveAtmosphere.dispose(); interiorScene.dispose();
   loadingOverlay.dispose();
+  survivalUi.dispose(); menu.dispose();
   testScene.dispose(); audio.dispose(); tuning.dispose(); tex.dispose();
   lowRes.dispose(); post.dispose(); hud.dispose(); tileDebug.dispose();
   renderer.dispose();
