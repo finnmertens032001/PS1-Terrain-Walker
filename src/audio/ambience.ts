@@ -15,12 +15,14 @@ export class AmbienceAudio {
   private windGain: GainNode | null = null;
   private windFilter: BiquadFilterNode | null = null;
   private waterGain: GainNode | null = null;
+  private caveGain: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private enabled = true;
   private volume = 0.45;
   private unlocked = false;
   private birdTimer = 2.0;
   private cricketTimer = 0.6;
+  private dripTimer = 1.6;
 
   constructor(enabled: boolean, volume: number) {
     this.enabled = enabled;
@@ -78,6 +80,20 @@ export class AmbienceAudio {
       waterSrc.start();
       this.waterGain = waterGain;
 
+      // Looping low subterranean cavern rumble/drone
+      const caveSrc = ctx.createBufferSource();
+      caveSrc.buffer = buf;
+      caveSrc.loop = true;
+      const caveFilter = ctx.createBiquadFilter();
+      caveFilter.type = 'lowpass';
+      caveFilter.frequency.value = 110;
+      caveFilter.Q.value = 2.4;
+      const caveGain = ctx.createGain();
+      caveGain.gain.value = 0;
+      caveSrc.connect(caveFilter).connect(caveGain).connect(this.masterGain);
+      caveSrc.start();
+      this.caveGain = caveGain;
+
       this.unlocked = true;
     } catch {
       // Ignore blocked audio contexts gracefully
@@ -98,23 +114,29 @@ export class AmbienceAudio {
     }
   }
 
-  update(dt: number, windSpeed: number, nightFactor: number, waterDistM: number): void {
+  update(dt: number, windSpeed: number, nightFactor: number, waterDistM: number, caveFactor = 0): void {
     if (!this.unlocked || !this.ctx || !this.enabled || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
+    const cf = Math.max(0, Math.min(1, caveFactor));
+    const outdoor = 1 - cf * 0.92;
 
     if (this.windGain && this.windFilter) {
-      const wg = Math.min(0.24, 0.04 + windSpeed * 0.07);
+      const wg = Math.min(0.24, 0.04 + windSpeed * 0.07) * outdoor;
       this.windGain.gain.setTargetAtTime(wg, now, 0.2);
-      this.windFilter.frequency.setTargetAtTime(240 + windSpeed * 210, now, 0.25);
+      this.windFilter.frequency.setTargetAtTime(240 + windSpeed * 210 * (1 - cf * 0.5), now, 0.25);
     }
 
     if (this.waterGain) {
       const near = waterDistM < 110 ? Math.max(0, 1 - waterDistM / 110) : 0;
-      this.waterGain.gain.setTargetAtTime(near * near * 0.22, now, 0.2);
+      this.waterGain.gain.setTargetAtTime(near * near * 0.22 * outdoor, now, 0.2);
     }
 
-    // Occasional birdsong during daylight
-    if (nightFactor < 0.35) {
+    if (this.caveGain) {
+      this.caveGain.gain.setTargetAtTime(cf * 0.22, now, 0.35);
+    }
+
+    // Occasional birdsong during daylight (silenced underground)
+    if (nightFactor < 0.35 && cf < 0.45) {
       this.birdTimer -= dt;
       if (this.birdTimer <= 0) {
         this.birdTimer = 2.6 + Math.random() * 5.2;
@@ -122,12 +144,21 @@ export class AmbienceAudio {
       }
     }
 
-    // Soft rhythmic crickets at night
-    if (nightFactor > 0.52) {
+    // Soft rhythmic crickets at night (silenced underground)
+    if (nightFactor > 0.52 && cf < 0.45) {
       this.cricketTimer -= dt;
       if (this.cricketTimer <= 0) {
         this.cricketTimer = 0.55 + Math.random() * 0.9;
         this.playCricketPulse();
+      }
+    }
+
+    // Echoed water drips inside caves
+    if (cf > 0.32) {
+      this.dripTimer -= dt;
+      if (this.dripTimer <= 0) {
+        this.dripTimer = 1.4 + Math.random() * 3.8;
+        this.playWaterDrip(cf);
       }
     }
   }
@@ -153,6 +184,32 @@ export class AmbienceAudio {
 
     src.connect(filter).connect(gain).connect(this.masterGain);
     src.start(now, Math.random() * 1.4, 0.11);
+  }
+
+  private playWaterDrip(caveFactor: number): void {
+    if (!this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const base = 1050 + Math.random() * 900;
+    const vol = 0.036 * caveFactor;
+    // Primary drop + subtle cavern echo tap
+    const taps = [
+      { delay: 0, amp: vol },
+      { delay: 0.16 + Math.random() * 0.08, amp: vol * 0.34 },
+    ];
+    for (const tap of taps) {
+      const t0 = now + tap.delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(base * 0.78, t0);
+      osc.frequency.exponentialRampToValueAtTime(base * 1.42, t0 + 0.045);
+      gain.gain.setValueAtTime(0.0005, t0);
+      gain.gain.linearRampToValueAtTime(tap.amp, t0 + 0.006);
+      gain.gain.exponentialRampToValueAtTime(0.0005, t0 + 0.09);
+      osc.connect(gain).connect(this.masterGain);
+      osc.start(t0);
+      osc.stop(t0 + 0.1);
+    }
   }
 
   private playBirdChirp(): void {

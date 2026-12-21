@@ -31,6 +31,14 @@ export function buildCellGeometry(
   skirtDepthM = 18,
   borderDropM = 280,
   holePredicate?: (wx: number, wz: number) => boolean,
+  holeTrianglePredicate?: (
+    x0: number,
+    z0: number,
+    x1: number,
+    z1: number,
+    x2: number,
+    z2: number,
+  ) => boolean,
 ): THREE.BufferGeometry {
   const seg = Math.max(2, Math.round(segments));
   const rowVerts = seg + 1;
@@ -86,18 +94,21 @@ export function buildCellGeometry(
   let ptr = 0;
 
   const isHoleTri = (i0: number, i1: number, i2: number): boolean => {
-    if (!holePredicate) return false;
+    if (!holeTrianglePredicate && !holePredicate) return false;
     const x0 = positions[i0 * 3] + cell.centerX;
     const z0 = positions[i0 * 3 + 2] + cell.centerZ;
     const x1 = positions[i1 * 3] + cell.centerX;
     const z1 = positions[i1 * 3 + 2] + cell.centerZ;
     const x2 = positions[i2 * 3] + cell.centerX;
     const z2 = positions[i2 * 3 + 2] + cell.centerZ;
+    if (holeTrianglePredicate) {
+      return holeTrianglePredicate(x0, z0, x1, z1, x2, z2);
+    }
     return (
-      holePredicate(x0, z0) ||
-      holePredicate(x1, z1) ||
-      holePredicate(x2, z2) ||
-      holePredicate((x0 + x1 + x2) / 3, (z0 + z1 + z2) / 3)
+      holePredicate!(x0, z0) ||
+      holePredicate!(x1, z1) ||
+      holePredicate!(x2, z2) ||
+      holePredicate!((x0 + x1 + x2) / 3, (z0 + z1 + z2) / 3)
     );
   };
 

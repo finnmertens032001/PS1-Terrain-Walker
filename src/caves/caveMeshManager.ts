@@ -10,20 +10,28 @@ import type { PsxSharedUniforms } from '../style/psxShaderChunks';
 import type { WorldData } from '../worldBake/types';
 import { sampleWorldHeight } from '../worldCells/cellSlicer';
 import type { CaveCarveField } from './carveField';
+import { clearCaveDebugMeshes, rebuildCaveDebugVolume } from './caveDebugVolume';
 import { createCaveMaterial } from './caveMaterial';
 import {
   CAVE_CHUNK_CELLS,
   CAVE_CHUNK_SIZE_M,
+  CAVE_COLLAR_EXTRA_M,
   CAVE_MESH_BUILD_BUDGET_MS,
   CAVE_MESH_LRU_MAX,
   CAVE_MESH_MAX_DRAW_CALLS,
   CAVE_MESH_MAX_TRIANGLES,
   CAVE_MESH_RADIUS_M,
   CAVE_OVERLAP_MARGIN_M,
-  CAVE_SURFACE_CHUNK_BAND_M,
   CAVE_VOXEL_SIZE_M,
 } from './constants';
 import { getEntrancesNearBounds, sampleSolidDensity, sampleSolidNormal } from './density';
+import {
+  computeRemovedBoundsForFootprint,
+  getEntranceMouthFootprint,
+  type MouthFootprintXZ,
+} from './holeGeometry';
+import { buildDoorTrigger, type DoorTriggerVolume } from './doorTrigger';
+import { buildEntrancePortal, getPortalFootprintXZ, type PortalSpec } from './portal';
 import { buildSurfaceNetChunk, type SurfaceNetMeshData } from './surfaceNets';
 import type { CaveEntrance, CaveWorldData } from './types';
 
@@ -80,6 +88,14 @@ export class CaveMeshManager {
 
   private readonly lru = new Map<string, CachedChunk>();
   private readonly tileBatches = new Map<number, TileBatchMesh>();
+  private readonly entranceChunkKeys = new Map<number, string[]>();
+  private readonly entranceFootprints = new Map<number, MouthFootprintXZ>();
+  private readonly entrancePortals = new Map<number, PortalSpec>();
+  private readonly doorTriggers: DoorTriggerVolume[] = [];
+  private readonly renderedChunkKeys = new Set<string>();
+  private gridOriginX = 0;
+  private gridOriginZ = 0;
+  private gridStepM = 16;
   private activeSpecs: ChunkSpec[] = [];
   private activeKeysSig = '';
   private buildQueue: ChunkSpec[] = [];
@@ -124,6 +140,9 @@ export class CaveMeshManager {
     field: CaveCarveField | null,
     reliefScale: number,
     tileTextures: THREE.Texture[],
+    gridOriginX = world.worldBounds.minX,
+    gridOriginZ = world.worldBounds.minZ,
+    gridStepM = 16,
   ): void {
     this.clear();
     this.world = world;
@@ -131,9 +150,64 @@ export class CaveMeshManager {
     this.field = field;
     this.reliefScale = reliefScale;
     this.tileTextures = tileTextures;
+    this.gridOriginX = gridOriginX;
+    this.gridOriginZ = gridOriginZ;
+    this.gridStepM = Math.max(1, gridStepM);
+    this.entranceFootprints.clear();
+    this.entrancePortals.clear();
+    this.doorTriggers.length = 0;
+    if (caves) {
+      const hAt = (wx: number, wz: number) =>
+        sampleWorldHeight(world, wx, wz, reliefScale) ?? 0;
+      for (const sys of caves.systems) {
+        for (const e of sys.entrances) {
+          const portal = buildEntrancePortal(e, hAt);
+          if (portal) {
+            this.entrancePortals.set(e.id, portal);
+            this.entranceFootprints.set(e.id, getPortalFootprintXZ(portal));
+            const trig = buildDoorTrigger(e, portal);
+            this.doorTriggers.push(trig);
+          } else {
+            this.entranceFootprints.set(e.id, getEntranceMouthFootprint(e, hAt));
+          }
+        }
+      }
+    }
     this.lastScanX = NaN;
     this.batchDirty = true;
     this.debugBuilt = false;
+  }
+
+  /** Returns the precomputed oriented mouth footprint for an entrance. */
+  getEntranceFootprint(entranceId: number): MouthFootprintXZ | undefined {
+    return this.entranceFootprints.get(entranceId);
+  }
+
+  /** Returns the cached hillside PortalSpec for an entrance, if any. */
+  getEntrancePortal(entranceId: number): PortalSpec | undefined {
+    return this.entrancePortals.get(entranceId);
+  }
+
+  /** Returns all doorway trigger volumes at the dark inner end of world cave throats. */
+  getDoorTriggers(): ReadonlyArray<DoorTriggerVolume> {
+    return this.doorTriggers;
+  }
+
+  /**
+   * Returns true only when every collar chunk covering `entranceId`'s exact
+   * removed-triangle XZ footprint (+ margin + vertical slope span) is built in
+   * the LRU cache and, if non-empty, included in the currently rendered batch.
+   */
+  areEntranceChunksReady(entranceId: number): boolean {
+    const keys = this.entranceChunkKeys.get(entranceId);
+    if (!keys || keys.length === 0) return false;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const cached = this.lru.get(k);
+      if (!cached) return false;
+      if (cached.mesh && !this.renderedChunkKeys.has(k)) return false;
+    }
+    return true;
   }
 
   setVisible(visible: boolean): void {
@@ -147,7 +221,7 @@ export class CaveMeshManager {
     this.debugGroup.visible = this.visible && visible;
     this.stats.debugActive = visible;
     if (!visible) {
-      this.clearDebugMeshes();
+      clearCaveDebugMeshes(this.debugGroup);
     } else {
       this.debugBuilt = false;
     }
@@ -228,9 +302,9 @@ export class CaveMeshManager {
     const pad = CAVE_VOXEL_SIZE_M;
     const desired = new Map<string, ChunkSpec>();
 
-    const addChunk = (cx: number, cy: number, cz: number) => {
+    const addChunk = (cx: number, cy: number, cz: number): boolean => {
       const key = packChunkKey(cx, cy, cz);
-      if (desired.has(key)) return;
+      if (desired.has(key)) return true;
       const ox = cx * cs;
       const oy = cy * cs;
       const oz = cz * cs;
@@ -238,16 +312,20 @@ export class CaveMeshManager {
       const dy = oy + cs * 0.5 - py;
       const dz = oz + cs * 0.5 - pz;
       const distSq = dx * dx + dy * dy + dz * dz;
-      if (distSq > rSq) return;
+      if (distSq > rSq) return false;
       const tileIndex = this.tileIndexAt(ox + cs * 0.5, oz + cs * 0.5);
       desired.set(key, { key, cx, cy, cz, ox, oy, oz, tileIndex, distSq });
+      return true;
     };
+
+    this.entranceChunkKeys.clear();
+    const sysPad = CAVE_OVERLAP_MARGIN_M + CAVE_COLLAR_EXTRA_M;
 
     for (let i = 0; i < caves.systems.length; i++) {
       const sys = caves.systems[i];
       const sb = sys.bounds;
-      if (sb.maxX + CAVE_OVERLAP_MARGIN_M < px - r || sb.minX - CAVE_OVERLAP_MARGIN_M > px + r) continue;
-      if (sb.maxZ + CAVE_OVERLAP_MARGIN_M < pz - r || sb.minZ - CAVE_OVERLAP_MARGIN_M > pz + r) continue;
+      if (sb.maxX + sysPad < px - r || sb.minX - sysPad > px + r) continue;
+      if (sb.maxZ + sysPad < pz - r || sb.minZ - sysPad > pz + r) continue;
 
       // Chunks intersecting tubes
       for (let ti = 0; ti < sys.tubes.length; ti++) {
@@ -281,21 +359,62 @@ export class CaveMeshManager {
         }
       }
 
-      // Overlap margin collar chunks around every entrance mouth (covers removed terrain quads cleanly)
+      // Exact removed-triangle XZ footprint + collar margin + vertical terrain slope span per entrance
       for (let ei = 0; ei < sys.entrances.length; ei++) {
         const e = sys.entrances[ei];
-        const em = e.radius + CAVE_OVERLAP_MARGIN_M + 10;
-        const surfY = sampleWorldHeight(world, e.position.x, e.position.z, this.reliefScale) ?? e.position.y;
-        const x0 = Math.floor((e.position.x - em) / cs);
-        const x1 = Math.floor((e.position.x + em) / cs);
-        const y0 = Math.floor((surfY - CAVE_SURFACE_CHUNK_BAND_M) / cs);
-        const y1 = Math.floor((surfY + CAVE_SURFACE_CHUNK_BAND_M) / cs);
-        const z0 = Math.floor((e.position.z - em) / cs);
-        const z1 = Math.floor((e.position.z + em) / cs);
+        const fp =
+          this.entranceFootprints.get(e.id) ??
+          getEntranceMouthFootprint(
+            e,
+            (wx, wz) => sampleWorldHeight(world, wx, wz, this.reliefScale) ?? e.position.y,
+          );
+        const hb = computeRemovedBoundsForFootprint(
+          fp,
+          this.gridOriginX,
+          this.gridOriginZ,
+          this.gridStepM,
+        );
+        const cMinX = hb.minX - CAVE_COLLAR_EXTRA_M;
+        const cMaxX = hb.maxX + CAVE_COLLAR_EXTRA_M;
+        const cMinZ = hb.minZ - CAVE_COLLAR_EXTRA_M;
+        const cMaxZ = hb.maxZ + CAVE_COLLAR_EXTRA_M;
+
+        // Sample terrain height across a 3x3 grid over the collar so steep hillsides stay covered
+        let minSurfY = Infinity;
+        let maxSurfY = -Infinity;
+        for (let sz = 0; sz <= 2; sz++) {
+          const wz = cMinZ + (cMaxZ - cMinZ) * (sz * 0.5);
+          for (let sx = 0; sx <= 2; sx++) {
+            const wx = cMinX + (cMaxX - cMinX) * (sx * 0.5);
+            const h = sampleWorldHeight(world, wx, wz, this.reliefScale);
+            const y = h ?? e.position.y;
+            if (y < minSurfY) minSurfY = y;
+            if (y > maxSurfY) maxSurfY = y;
+          }
+        }
+
+        const x0 = Math.floor(cMinX / cs);
+        const x1 = Math.floor(cMaxX / cs);
+        const y0 = Math.floor((minSurfY - 8) / cs);
+        const y1 = Math.floor((maxSurfY + 8) / cs);
+        const z0 = Math.floor(cMinZ / cs);
+        const z1 = Math.floor(cMaxZ / cs);
+
+        const reqKeys: string[] = [];
+        let allAdded = true;
         for (let cz = z0; cz <= z1; cz++) {
           for (let cy = y0; cy <= y1; cy++) {
-            for (let cx = x0; cx <= x1; cx++) addChunk(cx, cy, cz);
+            for (let cx = x0; cx <= x1; cx++) {
+              if (addChunk(cx, cy, cz)) {
+                reqKeys.push(packChunkKey(cx, cy, cz));
+              } else {
+                allAdded = false;
+              }
+            }
           }
+        }
+        if (allAdded && reqKeys.length > 0) {
+          this.entranceChunkKeys.set(e.id, reqKeys);
         }
       }
     }
@@ -366,6 +485,12 @@ export class CaveMeshManager {
       return h0 + (h1 - h0) * tz;
     };
 
+    const nearbyPortals: PortalSpec[] = [];
+    for (let i = 0; i < nearbyEntrances.length; i++) {
+      const p = this.entrancePortals.get(nearbyEntrances[i].id);
+      if (p) nearbyPortals.push(p);
+    }
+
     const mesh = buildSurfaceNetChunk({
       originX: spec.ox,
       originY: spec.oy,
@@ -374,9 +499,9 @@ export class CaveMeshManager {
       voxelSizeM: CAVE_VOXEL_SIZE_M,
       heightAt,
       sampleSolid: (x, y, z) =>
-        sampleSolidDensity(field, nearbyEntrances, heightAt, x, y, z),
+        sampleSolidDensity(field, nearbyEntrances, heightAt, x, y, z, nearbyPortals),
       sampleNormal: (x, y, z) =>
-        sampleSolidNormal(field, nearbyEntrances, heightAt, x, y, z, 1.6),
+        sampleSolidNormal(field, nearbyEntrances, heightAt, x, y, z, 1.6, nearbyPortals),
     });
 
     if (!mesh) {
@@ -411,6 +536,7 @@ export class CaveMeshManager {
 
   private rebuildBatches(): void {
     const grouped = new Map<number, CachedChunk[]>();
+    this.renderedChunkKeys.clear();
     let totalTris = 0;
     let activeChunks = 0;
 
@@ -427,6 +553,7 @@ export class CaveMeshManager {
         grouped.set(c.tileIndex, list);
       }
       list.push(c);
+      this.renderedChunkKeys.add(s.key);
       totalTris += c.mesh.triangleCount;
       activeChunks++;
     }
@@ -503,71 +630,27 @@ export class CaveMeshManager {
   }
 
   private rebuildDebugVolume(px: number, pz: number): void {
-    this.clearDebugMeshes();
-    if (!this.caves) return;
-    const r = CAVE_MESH_RADIUS_M + 120;
-
-    const tubeMat = new THREE.MeshBasicMaterial({
-      color: 0xff6a2b,
-      transparent: true,
-      opacity: 0.32,
-      depthWrite: false,
-      wireframe: false,
+    rebuildCaveDebugVolume({
+      group: this.debugGroup,
+      caves: this.caves,
+      world: this.world,
+      reliefScale: this.reliefScale,
+      px,
+      pz,
+      gridOriginX: this.gridOriginX,
+      gridOriginZ: this.gridOriginZ,
+      gridStepM: this.gridStepM,
+      entranceFootprints: this.entranceFootprints,
+      entrancePortals: this.entrancePortals,
     });
-    const sphereGeo = new THREE.SphereGeometry(1, 7, 5);
-    const dummy = new THREE.Object3D();
-    const matrices: THREE.Matrix4[] = [];
-
-    for (const sys of this.caves.systems) {
-      const sb = sys.bounds;
-      if (sb.maxX < px - r || sb.minX > px + r || sb.maxZ < pz - r || sb.minZ > pz + r) continue;
-      for (const tube of sys.tubes) {
-        for (const p of tube.points) {
-          if (Math.hypot(p.x - px, p.z - pz) > r) continue;
-          dummy.position.set(p.x, p.y, p.z);
-          dummy.rotation.set(0, 0, 0);
-          dummy.scale.setScalar(p.r);
-          dummy.updateMatrix();
-          matrices.push(dummy.matrix.clone());
-        }
-      }
-      for (const ch of sys.chambers) {
-        if (Math.hypot(ch.center.x - px, ch.center.z - pz) > r) continue;
-        dummy.position.set(ch.center.x, ch.center.y, ch.center.z);
-        dummy.rotation.set(0, ch.yaw, 0);
-        dummy.scale.set(ch.rx, ch.ry, ch.rz);
-        dummy.updateMatrix();
-        matrices.push(dummy.matrix.clone());
-      }
-    }
-
-    if (matrices.length === 0) {
-      sphereGeo.dispose();
-      tubeMat.dispose();
-      return;
-    }
-
-    const inst = new THREE.InstancedMesh(sphereGeo, tubeMat, matrices.length);
-    for (let i = 0; i < matrices.length; i++) inst.setMatrixAt(i, matrices[i]);
-    inst.instanceMatrix.needsUpdate = true;
-    inst.frustumCulled = false;
-    this.debugGroup.add(inst);
-  }
-
-  private clearDebugMeshes(): void {
-    const objs = this.debugGroup.children.slice();
-    for (const obj of objs) {
-      this.debugGroup.remove(obj);
-      if ((obj as THREE.Mesh).isMesh) {
-        const m = obj as THREE.Mesh;
-        m.geometry.dispose();
-        (m.material as THREE.Material).dispose();
-      }
-    }
   }
 
   private clear(): void {
     this.lru.clear();
+    this.entranceChunkKeys.clear();
+    this.entrancePortals.clear();
+    this.doorTriggers.length = 0;
+    this.renderedChunkKeys.clear();
     this.activeSpecs = [];
     this.activeKeysSig = '';
     this.buildQueue = [];
@@ -577,7 +660,7 @@ export class CaveMeshManager {
       tb.material.dispose();
     }
     this.tileBatches.clear();
-    this.clearDebugMeshes();
+    clearCaveDebugMeshes(this.debugGroup);
     this.stats = {
       chunksCached: 0,
       chunksActive: 0,

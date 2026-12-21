@@ -166,12 +166,15 @@ describe('caves (Phase 1)', () => {
         expect(e.position.x).toBeLessThanOrEqual(maxX);
         expect(e.position.z).toBeGreaterThanOrEqual(minZ);
         expect(e.position.z).toBeLessThanOrEqual(maxZ);
-        if (e.kind === 'hillside') {
-          expect(e.slopeDeg).toBeGreaterThanOrEqual(CAVE_ENTRANCE_SLOPE_MIN_DEG);
-          expect(e.slopeDeg).toBeLessThanOrEqual(CAVE_ENTRANCE_SLOPE_MAX_DEG);
-        }
+        expect(e.kind).toBe('hillside');
+        expect(e.slopeDeg).toBeGreaterThanOrEqual(CAVE_ENTRANCE_SLOPE_MIN_DEG);
+        expect(e.slopeDeg).toBeLessThanOrEqual(CAVE_ENTRANCE_SLOPE_MAX_DEG);
       }
+      expect(sys.chambers.length).toBe(0);
+      expect(sys.tubes.length).toBe(sys.entrances.length);
       for (const t of sys.tubes) {
+        expect(t.kind).not.toBe('shaft');
+        expect(t.points.length).toBe(3);
         expect(t.bounds.minX).toBeGreaterThanOrEqual(minX - 0.001);
         expect(t.bounds.maxX).toBeLessThanOrEqual(maxX + 0.001);
         expect(t.bounds.minZ).toBeGreaterThanOrEqual(minZ - 0.001);
@@ -288,8 +291,8 @@ describe('caves (Phase 1)', () => {
     expect(pctWithin800).toBeGreaterThanOrEqual(75);
   });
 
-  it('bumps WORLD_BAKE_VERSION to 2 and persists caves in worldCache', async () => {
-    expect(WORLD_BAKE_VERSION).toBe(2);
+  it('bumps WORLD_BAKE_VERSION to 3 and persists caves in worldCache', async () => {
+    expect(WORLD_BAKE_VERSION).toBe(3);
     const store = createMemoryWorldCache();
     const res = await loadOrBakeWorld({
       lat: 46.6535,
@@ -314,7 +317,7 @@ describe('caves (Phase 1)', () => {
       fetchOsm: async (key) => ({ key, roads: [], water: [], buildings: [] }),
     });
     expect(res.world.caves).toBeDefined();
-    expect(res.world.version).toBe(2);
+    expect(res.world.version).toBe(3);
 
     const hit = await loadOrBakeWorld({
       lat: 46.6535,

@@ -27,6 +27,24 @@ import { TuningPanel, type TuningState } from './ui/tuningPanel';
 import { loadOrBakeWorld } from './worldCache/worldCache';
 import { CellWorldManager } from './worldCells/cellWorldManager';
 import { DEFAULT_CELL_LOD_CONFIG } from './worldCells/types';
+import { CAVE_PORTAL_TELEPORT_OUT_M } from './caves/constants';
+import { CaveAtmosphere } from './caves/caveAtmosphere';
+import { stepPlayerInCaves } from './caves/cavePhysics';
+import {
+  DoorTriggerLatch,
+  checkDoorTriggers,
+  computeExteriorExitSpawn,
+} from './caves/doorTrigger';
+import {
+  INTERIOR_STYLE_LIST,
+  INTERIOR_STYLE_PROFILES,
+  InteriorScene,
+  LoadingOverlay,
+  deriveInteriorSeed,
+  pickInteriorStyle,
+  type InteriorSceneStats,
+  type InteriorStyle,
+} from './interiors';
 import { PreviewScreen } from './previewScreen/previewScreen';
 import type { PickedSpawn } from './previewScreen/dioramaBuilder';
 import type { WorldData } from './worldBake/types';
@@ -96,6 +114,10 @@ const testScene = createTestScene(scene, {
   bark: tex.bark, lampGlow: tex.sky.lampGlow, shared: sharedUniforms,
 });
 const audio = new AmbienceAudio(CONFIG.ENABLE_AUDIO, CONFIG.AUDIO_VOLUME);
+const caveAtmosphere = new CaveAtmosphere(scene);
+const interiorScene = new InteriorScene(tex.cliff, tex.ground.grimeOverlay, sharedUniforms);
+const loadingOverlay = new LoadingOverlay(document.body);
+const doorLatch = new DoorTriggerLatch();
 const unlockAudio = () => audio.unlock();
 window.addEventListener('pointerdown', unlockAudio, { passive: true });
 window.addEventListener('keydown', unlockAudio, { passive: true });
@@ -117,6 +139,28 @@ let lastChunkEventMs = 0;
 const tuningState: TuningState = { ambientScale: 1.0, sunScale: 1.0, cloudCoverageOverride: -1 };
 let origin = createWorldOrigin(CONFIG.DEFAULT_LAT, CONFIG.DEFAULT_LON, CONFIG.CHUNK_ZOOM);
 const player: PlayerState = { x: 0, y: 1200, z: 0, vy: 0, grounded: false, waitingForTerrain: true, slopeDeg: 0 };
+let interiorActive = false;
+let interiorSeed = 0;
+let interiorEntranceId = 0;
+let interiorStyle: InteriorStyle = 'natural';
+let interiorLinkedEntranceId: number | undefined;
+let interiorHintText = '';
+let worldDoorHintText = '';
+let exitCooldownSec = 0;
+let lastInteriorStats: InteriorSceneStats | null = null;
+let savedWorldPlayer: {
+  x: number;
+  y: number;
+  z: number;
+  vy: number;
+  grounded: boolean;
+  waitingForTerrain: boolean;
+  inCave?: boolean;
+  caveDepthM?: number;
+  yaw: number;
+  pitch: number;
+  flyMode: boolean;
+} | null = null;
 const _playerVec = new THREE.Vector3();
 
 const cellWorld = new CellWorldManager(
@@ -342,6 +386,9 @@ function enterBoundedWorld(bakedWorld: WorldData, spawn: PickedSpawn): void {
   player.vy = 0;
   player.grounded = true;
   player.waitingForTerrain = false;
+  player.inCave = false;
+  player.caveDepthM = 0;
+  caveAtmosphere.reset();
   controls.pitch = -0.05;
   controls.yaw = 0.4;
   hud.setWaiting(false);
@@ -432,23 +479,180 @@ function teleportToNearestCaveEntrance(): void {
     return;
   }
   const e = nearest.entrance;
-  // Stand slightly outside the hillside opening (or slightly back from a shaft rim), facing in
-  const offsetM = e.kind === 'shaft' ? e.radius + 4 : 6;
-  const tx = e.kind === 'shaft' ? e.position.x + offsetM : e.position.x - e.dir.x * offsetM;
-  const tz = e.kind === 'shaft' ? e.position.z : e.position.z - e.dir.z * offsetM;
+  const portal = cellWorld.getEntrancePortal(e);
+  // Stand 15 m outside the portal apron front edge (or slightly back from a shaft rim), facing the mouth
+  let tx: number;
+  let tz: number;
+  let lookX = e.position.x;
+  let lookZ = e.position.z;
+  if (portal) {
+    tx = portal.originX - portal.dirX * CAVE_PORTAL_TELEPORT_OUT_M;
+    tz = portal.originZ - portal.dirZ * CAVE_PORTAL_TELEPORT_OUT_M;
+    lookX = portal.originX + portal.dirX * portal.mouthFaceS;
+    lookZ = portal.originZ + portal.dirZ * portal.mouthFaceS;
+  } else {
+    const offsetM = e.kind === 'shaft' ? e.radius + 4 : 6;
+    tx = e.kind === 'shaft' ? e.position.x + offsetM : e.position.x - e.dir.x * offsetM;
+    tz = e.kind === 'shaft' ? e.position.z : e.position.z - e.dir.z * offsetM;
+  }
   const cl = cellWorld.clampPlayerToBorder(tx, tz);
-  const ty = (cellWorld.heightAt(cl.x, cl.z) ?? e.position.y) + CONFIG.PLAYER_EYE_HEIGHT_M;
+  const ty = (cellWorld.heightAt(cl.x, cl.z) ?? (portal?.floorY ?? e.position.y)) + CONFIG.PLAYER_EYE_HEIGHT_M;
   player.x = cl.x;
   player.y = ty;
   player.z = cl.z;
   player.vy = 0;
   player.grounded = true;
   player.waitingForTerrain = false;
-  controls.yaw = Math.atan2(-(e.position.x - cl.x), -(e.position.z - cl.z));
-  controls.pitch = e.kind === 'shaft' ? -0.45 : -0.1;
+  player.inCave = false;
+  player.caveDepthM = 0;
+  controls.yaw = Math.atan2(-(lookX - cl.x), -(lookZ - cl.z));
+  controls.pitch = e.kind === 'shaft' ? -0.45 : -0.05;
   hud.setStatus(
-    `Teleported to cave #${e.systemId} (${e.kind}, slope ${e.slopeDeg.toFixed(0)}°, r=${e.radius.toFixed(1)}m, was ${nearest.distM.toFixed(0)}m away)`,
+    `Teleported to cave #${e.systemId} (${e.kind}, slope ${e.slopeDeg.toFixed(0)}°, w=${(e.mouthWidthM ?? e.radius * 2).toFixed(1)}m, was ${nearest.distM.toFixed(0)}m away)`,
   );
+}
+function saveWorldPlayerState(): void {
+  savedWorldPlayer = {
+    x: player.x,
+    y: player.y,
+    z: player.z,
+    vy: player.vy,
+    grounded: player.grounded,
+    waitingForTerrain: player.waitingForTerrain,
+    inCave: player.inCave,
+    caveDepthM: player.caveDepthM,
+    yaw: controls.yaw,
+    pitch: controls.pitch,
+    flyMode: controls.flyMode,
+  };
+}
+function loadInteriorAtSeed(seed: number, style: InteriorStyle = interiorStyle): void {
+  interiorSeed = seed >>> 0;
+  interiorStyle = style;
+  const layout = interiorScene.load(interiorSeed, style, interiorEntranceId);
+  player.x = layout.spawn.x;
+  player.y = layout.spawn.y + CONFIG.PLAYER_EYE_HEIGHT_M;
+  player.z = layout.spawn.z;
+  player.vy = 0;
+  player.grounded = true;
+  player.waitingForTerrain = false;
+  player.inCave = true;
+  player.caveDepthM = 14;
+  controls.flyMode = false;
+  controls.yaw = 0;
+  controls.pitch = -0.04;
+  exitCooldownSec = 1.6;
+  interiorHintText = '';
+  hud.setWaiting(false);
+}
+function enterInteriorViaDoor(
+  entranceId: number,
+  linkedEntranceId?: number,
+): void {
+  if (loadingOverlay.isActive() || interiorActive) return;
+  saveWorldPlayerState();
+  const worldSeed = cellWorld.getCaves()?.seed ?? 1337;
+  const ent = cellWorld.findEntranceById(entranceId);
+  const styleCtx = ent ? cellWorld.getStyleContextForEntrance(ent) : undefined;
+  const style = pickInteriorStyle(worldSeed, entranceId, styleCtx);
+  const profile = INTERIOR_STYLE_PROFILES[style];
+  const accentHex = `#${profile.accentColor.toString(16).padStart(6, '0')}`;
+  interiorEntranceId = entranceId;
+  interiorLinkedEntranceId = linkedEntranceId;
+  void loadingOverlay.runTransition(profile.label.toUpperCase(), accentHex, () => {
+    interiorActive = true;
+    loadInteriorAtSeed(deriveInteriorSeed(worldSeed, entranceId, style), style);
+  });
+}
+function exitInteriorViaDoor(kind: 'main' | 'secondary'): void {
+  if (loadingOverlay.isActive() || !interiorActive) return;
+  const targetId =
+    kind === 'secondary' && interiorLinkedEntranceId !== undefined
+      ? interiorLinkedEntranceId
+      : interiorEntranceId;
+  void loadingOverlay.runTransition('RETURNING TO SURFACE', '#d8b470', () => {
+    interiorActive = false;
+    interiorHintText = '';
+    const ent = cellWorld.findEntranceById(targetId);
+    const portal = ent ? cellWorld.getEntrancePortal(ent) : null;
+    if (ent && portal) {
+      const sp = computeExteriorExitSpawn(portal, (wx, wz) => cellWorld.heightAt(wx, wz), 5.0);
+      const cl = cellWorld.clampPlayerToBorder(sp.x, sp.z);
+      player.x = cl.x;
+      player.y = sp.footY + CONFIG.PLAYER_EYE_HEIGHT_M;
+      player.z = cl.z;
+      player.vy = 0;
+      player.grounded = true;
+      player.waitingForTerrain = false;
+      player.inCave = false;
+      player.caveDepthM = 0;
+      controls.flyMode = false;
+      controls.yaw = sp.yaw;
+      controls.pitch = -0.04;
+      doorLatch.lock(ent.id, 2.5);
+    } else if (savedWorldPlayer) {
+      player.x = savedWorldPlayer.x;
+      player.y = savedWorldPlayer.y;
+      player.z = savedWorldPlayer.z;
+      player.vy = savedWorldPlayer.vy;
+      player.grounded = savedWorldPlayer.grounded;
+      player.waitingForTerrain = savedWorldPlayer.waitingForTerrain;
+      player.inCave = savedWorldPlayer.inCave;
+      player.caveDepthM = savedWorldPlayer.caveDepthM;
+      controls.yaw = savedWorldPlayer.yaw;
+      controls.pitch = savedWorldPlayer.pitch;
+      controls.flyMode = savedWorldPlayer.flyMode;
+      doorLatch.lock(null, 2.0);
+    }
+    savedWorldPlayer = null;
+    hud.setStatus(
+      kind === 'secondary' && targetId !== interiorEntranceId
+        ? `Emerged at secondary exit (#${targetId})`
+        : 'Returned to world',
+    );
+  });
+}
+function toggleInteriorDebug(): void {
+  if (preview.isActive || loadingOverlay.isActive()) return;
+  if (interiorActive) {
+    interiorActive = false;
+    interiorHintText = '';
+    if (savedWorldPlayer) {
+      player.x = savedWorldPlayer.x;
+      player.y = savedWorldPlayer.y;
+      player.z = savedWorldPlayer.z;
+      player.vy = savedWorldPlayer.vy;
+      player.grounded = savedWorldPlayer.grounded;
+      player.waitingForTerrain = savedWorldPlayer.waitingForTerrain;
+      player.inCave = savedWorldPlayer.inCave;
+      player.caveDepthM = savedWorldPlayer.caveDepthM;
+      controls.yaw = savedWorldPlayer.yaw;
+      controls.pitch = savedWorldPlayer.pitch;
+      controls.flyMode = savedWorldPlayer.flyMode;
+      savedWorldPlayer = null;
+    }
+    doorLatch.lock(null, 1.5);
+    hud.setStatus('Returned to world');
+    return;
+  }
+  saveWorldPlayerState();
+  const worldSeed = cellWorld.getCaves()?.seed ?? 1337;
+  const nearest = boundedActive ? cellWorld.findNearestCaveEntrance(player.x, player.z) : null;
+  interiorEntranceId = nearest?.entrance.id ?? 0;
+  interiorLinkedEntranceId = nearest?.entrance.linkedEntranceId;
+  const styleCtx = nearest ? cellWorld.getStyleContextForEntrance(nearest.entrance) : undefined;
+  const style = pickInteriorStyle(worldSeed, interiorEntranceId, styleCtx);
+  interiorActive = true;
+  loadInteriorAtSeed(deriveInteriorSeed(worldSeed, interiorEntranceId, style), style);
+}
+function nextInteriorSeed(): void {
+  if (!interiorActive || loadingOverlay.isActive()) return;
+  loadInteriorAtSeed((interiorSeed + 1) >>> 0, interiorStyle);
+}
+function nextInteriorStyle(): void {
+  if (!interiorActive || loadingOverlay.isActive()) return;
+  const idx = (INTERIOR_STYLE_LIST.indexOf(interiorStyle) + 1) % INTERIOR_STYLE_LIST.length;
+  loadInteriorAtSeed(interiorSeed, INTERIOR_STYLE_LIST[idx]);
 }
 window.addEventListener('keydown', (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
@@ -456,6 +660,13 @@ window.addEventListener('keydown', (e) => {
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
   if (e.code === 'KeyB') cycleDebugView();
   else if (e.code === 'KeyK') teleportToNearestCaveEntrance();
+  else if (e.code === 'KeyJ') toggleInteriorDebug();
+  else if (e.code === 'KeyU') nextInteriorSeed();
+  else if (e.code === 'KeyY') nextInteriorStyle();
+  else if (e.code === 'KeyL') {
+    const on = interiorActive ? interiorScene.toggleLantern() : caveAtmosphere.toggleLantern();
+    hud.setStatus(on ? 'Cave lantern ON [L]' : 'Cave lantern OFF [L]');
+  }
 });
 
 function handleResize(): void {
@@ -545,13 +756,108 @@ function tick(): void {
     return;
   }
 
+  if (interiorActive) {
+    if (!loadingOverlay.isActive()) {
+      const intCol = interiorScene.getCollision();
+      if (intCol) {
+        stepPlayerInCaves(
+          player,
+          controls.input,
+          controls.yaw,
+          controls.flyMode,
+          CONFIG,
+          intCol,
+          Math.min(0.05, dt),
+        );
+      }
+      if (exitCooldownSec > 0) exitCooldownSec = Math.max(0, exitCooldownSec - dt);
+      const exCheck = interiorScene.checkExitTrigger(
+        player.x,
+        player.y - CONFIG.PLAYER_EYE_HEIGHT_M,
+        player.z,
+      );
+      interiorHintText = exCheck.hint
+        ? exCheck.hint.kind === 'secondary'
+          ? ' · [EXIT TO HILLSIDE]'
+          : ' · [EXIT TO SURFACE]'
+        : '';
+      if (exCheck.exit && exitCooldownSec <= 0) {
+        exitInteriorViaDoor(exCheck.exit.kind);
+      }
+    }
+    _playerVec.set(player.x, player.y + (player.bobOffsetY ?? 0), player.z);
+    camera.position.copy(_playerVec);
+    camera.rotation.y = controls.yaw;
+    camera.rotation.x = controls.pitch;
+    sharedUniforms.uCameraPos.value.copy(_playerVec);
+    lastInteriorStats = interiorScene.update(dt, elapsed, player.x, player.y, player.z, camera);
+    audio.update(dt, 0, 0, 9999, 1.0);
+    if (player.stepEvent && !loadingOverlay.isActive()) audio.playFootstep('rock', controls.input.run);
+
+    post.setTime(elapsed);
+    post.setFrameExposure(1.0 * CONFIG.EXPOSURE_LIFT);
+    renderer.setRenderTarget(lowRes.target);
+    renderer.clear();
+    renderer.render(interiorScene.scene, camera);
+    const sceneTris = renderer.info.render.triangles;
+    const sceneCalls = renderer.info.render.calls;
+    post.render(renderer, renderer.domElement.width, renderer.domElement.height);
+
+    hudAccum += dt;
+    if (hudAccum >= 0.25 && lastInteriorStats) {
+      hudAccum = 0;
+      const st = lastInteriorStats;
+      hud.setPerf(
+        smoothedFps,
+        sceneTris,
+        sceneCalls,
+        `${lowRes.width}x${lowRes.height}`,
+        'CAVE',
+        sceneTris > CONFIG.MAX_TRIANGLES_BUDGET || sceneCalls > CONFIG.MAX_DRAW_CALLS_BUDGET,
+        `int:${st.chunksBuilt}/${st.chunksTotal}`,
+      );
+      hud.setStatus(
+        `${st.styleLabel} (${st.style}) · seed=${st.seed.toString(16)} · rooms=${st.roomCount} · tris=${sceneTris} · dc=${sceneCalls} · ${smoothedFps.toFixed(0)}fps${interiorHintText} · [J] exit [U] seed [Y] style [L] torch:${st.lanternOn ? 'ON' : 'OFF'}`,
+      );
+    }
+    if (isSoftwareGl) afterDraw(tick);
+    else rafId = requestAnimationFrame(tick);
+    return;
+  }
+
   let borderFade = 0;
   if (mode === 'terrain') {
     if (boundedActive) {
-      stepPlayer(player, controls, _boundedSampler, CONFIG, dt, undefined, _forestEnv);
-      const cl = cellWorld.clampPlayerToBorder(player.x, player.z);
-      player.x = cl.x;
-      player.z = cl.z;
+      if (!loadingOverlay.isActive()) {
+        stepPlayer(
+          player,
+          controls,
+          _boundedSampler,
+          CONFIG,
+          dt,
+          undefined,
+          _forestEnv,
+          cellWorld.getCaveCollision() ?? undefined,
+        );
+        const cl = cellWorld.clampPlayerToBorder(player.x, player.z);
+        player.x = cl.x;
+        player.z = cl.z;
+        const doorRes = checkDoorTriggers(
+          cellWorld.getDoorTriggers(),
+          player.x,
+          player.y - CONFIG.PLAYER_EYE_HEIGHT_M,
+          player.z,
+        );
+        if (doorRes.hint) {
+          worldDoorHintText = ' · [Natural cavern — walk forward to enter]';
+        } else {
+          worldDoorHintText = '';
+        }
+        const hit = doorLatch.update(dt, doorRes.triggered);
+        if (hit) {
+          enterInteriorViaDoor(hit.entranceId, hit.linkedEntranceId);
+        }
+      }
       hud.setWaiting(false);
     } else {
       stepPlayer(player, controls, sampler, CONFIG, dt, undefined, _forestEnv);
@@ -614,6 +920,19 @@ function tick(): void {
   sun.color.setHex(pal.lightColor);
   sun.intensity = pal.lightIntensity * tuningState.sunScale * (1 - canopyDim * 0.38);
 
+  const caveAtmos = caveAtmosphere.update(
+    dt,
+    elapsed,
+    boundedActive && mode === 'terrain' && Boolean(player.inCave),
+    player.caveDepthM ?? 0,
+    camera,
+    fog,
+    scene.background as THREE.Color,
+    hemi,
+    sun,
+    wf.celestial.nightFactor,
+  );
+
   sharedUniforms.uCloudShadowOffset.value.copy(world.sky.getCloudShadowOffset());
   sharedUniforms.uCloudCoverage.value = wf.weather.cloudCoverage;
   sharedUniforms.uCloudShadowsOn.value = CONFIG.ENABLE_CLOUDS && CONFIG.ENABLE_CLOUD_SHADOWS ? 1.0 : 0.0;
@@ -626,9 +945,10 @@ function tick(): void {
     wf.celestial.nightFactor,
     CONFIG,
   );
-  audio.update(dt, wf.weather.windSpeed, wf.celestial.nightFactor, wf.waterDistM);
+  audio.update(dt, wf.weather.windSpeed, wf.celestial.nightFactor, wf.waterDistM, caveAtmos.darkness);
   if (player.stepEvent) {
-    const surf: FootstepSurface = mode === 'diorama' ? 'asphalt' : player.slopeDeg > 28 ? 'rock' : 'grass';
+    const surf: FootstepSurface =
+      mode === 'diorama' ? 'asphalt' : player.inCave || player.slopeDeg > 28 ? 'rock' : 'grass';
     audio.playFootstep(surf, controls.input.run);
   }
 
@@ -695,8 +1015,11 @@ function tick(): void {
       const ll = worldToLatLon(player.x, player.z, origin);
       if (boundedActive) {
         const bs = cellWorld.getStats();
+        const caveTag = player.inCave
+          ? ` · CAVE ${(player.caveDepthM ?? 0).toFixed(0)}m${caveAtmosphere.isLanternOn() ? ' [L]' : ' [L:OFF]'}`
+          : '';
         hud.setStatus(
-          `${ll.lat.toFixed(5)}, ${ll.lon.toFixed(5)} · ${player.y.toFixed(0)}m · ${bs.visibleCells}/${bs.totalCells} cells (L0:${bs.lod0Cells} L1:${bs.lod1Cells} L2:${bs.lod2Cells})${bs.borderFadeFactor > 0.05 ? ' · BORDER' : ''}${controls.flyMode ? ' · FLY' : ''}`,
+          `${ll.lat.toFixed(5)}, ${ll.lon.toFixed(5)} · ${player.y.toFixed(0)}m · ${bs.visibleCells}/${bs.totalCells} cells (L0:${bs.lod0Cells} L1:${bs.lod1Cells} L2:${bs.lod2Cells})${bs.borderFadeFactor > 0.05 ? ' · BORDER' : ''}${caveTag}${worldDoorHintText}${controls.flyMode ? ' · FLY' : ''}`,
         );
       } else {
         const cs = chunkManager.stats;
@@ -726,7 +1049,8 @@ window.addEventListener('beforeunload', () => {
   window.removeEventListener('keydown', unlockAudio);
   bakeAbort?.abort();
   controls.dispose(); world.dispose(); lightPool.dispose(); chunkManager.dispose();
-  cellWorld.dispose(); preview.dispose();
+  cellWorld.dispose(); preview.dispose(); caveAtmosphere.dispose(); interiorScene.dispose();
+  loadingOverlay.dispose();
   testScene.dispose(); audio.dispose(); tuning.dispose(); tex.dispose();
   lowRes.dispose(); post.dispose(); hud.dispose(); tileDebug.dispose();
   renderer.dispose();

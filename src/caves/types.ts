@@ -54,9 +54,19 @@ export interface CaveEntrance {
   id: number;
   systemId: number;
   position: CaveVec3;
-  /** Unit inward direction pointing from the surface opening into the cave. */
+  /** Unit inward direction pointing horizontally into the hill (opposite downslope), or (0,-1,0) for shafts. */
   dir: CaveVec3;
   radius: number;
+  /** Total arch mouth width (meters) for hillside entrances (5-8 m). */
+  mouthWidthM?: number;
+  /** Total arch mouth height (meters) for hillside entrances (3-5 m). */
+  mouthHeightM?: number;
+  /** Downhill outer endpoint of the nearly-horizontal entrance throat segment. */
+  throatStart?: CaveVec3;
+  /** Uphill inner endpoint of the nearly-horizontal entrance throat segment. */
+  throatEnd?: CaveVec3;
+  /** Optional paired hillside entrance ID reachable through the cave interior's secondary exit. */
+  linkedEntranceId?: number;
   slopeDeg: number;
   kind: CaveEntranceKind;
 }

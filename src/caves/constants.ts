@@ -13,11 +13,11 @@ export const CAVE_GRID_JITTER = 0.72;
 export const CAVE_BORDER_MARGIN_M = 250;
 
 /** Allowed hillside terrain slope range (degrees) for cave entrances. */
-export const CAVE_ENTRANCE_SLOPE_MIN_DEG = 12;
-export const CAVE_ENTRANCE_SLOPE_MAX_DEG = 45;
+export const CAVE_ENTRANCE_SLOPE_MIN_DEG = 15;
+export const CAVE_ENTRANCE_SLOPE_MAX_DEG = 28;
 
 /** Nearby ring search parameters when a cell's initial candidate site is invalid. */
-export const CAVE_SITE_SEARCH_RINGS = 3;
+export const CAVE_SITE_SEARCH_RINGS = 5;
 export const CAVE_SITE_SEARCH_SAMPLES = 16;
 export const CAVE_SITE_SEARCH_STEP_M = 110;
 
@@ -98,11 +98,63 @@ export const CAVE_MESH_RADIUS_M = 300;
 /** Radius (meters) beyond which heightfield cells stay intact (no hole cut). */
 export const CAVE_HOLE_CUT_RADIUS_M = 350;
 
-/** Overlap margin ring (meters) where the cave mesh extends under/flush with terrain. */
-export const CAVE_OVERLAP_MARGIN_M = 12;
+/** Extra radius (meters) added to entrance.radius when cutting circular shaft hole discs. */
+export const CAVE_HOLE_RADIUS_PAD_M = 4.0;
 
-/** Smooth fade ring width (meters) outside a surface opening where carve tapers to 0. */
-export const CAVE_ENTRANCE_RING_FADE_M = 8;
+/** Overlap margin ring (meters) used for cell-to-entrance association (covers portal + 16 m quads). */
+export const CAVE_OVERLAP_MARGIN_M = 44;
+
+/** Extra overlap margin (meters) added beyond the exact removed-triangle XZ bounds. */
+export const CAVE_COLLAR_EXTRA_M = 10;
+
+/** Smooth fade ring width (meters) outside inner opening throat where carve tapers to 0. */
+export const CAVE_ENTRANCE_RING_FADE_M = 3.5;
+
+/** Hillside cave mouth arch dimensions (total width and height in meters). */
+export const CAVE_MOUTH_WIDTH_MIN_M = 5.0;
+export const CAVE_MOUTH_WIDTH_MAX_M = 8.0;
+export const CAVE_MOUTH_HEIGHT_MIN_M = 3.5;
+export const CAVE_MOUTH_HEIGHT_MAX_M = 5.0;
+
+/** Nearly-horizontal inward run length (meters) for the entrance throat segment. */
+export const CAVE_THROAT_RUN_MIN_M = 15.0;
+export const CAVE_THROAT_RUN_MAX_M = 20.0;
+
+/** Outward downhill extension (meters) so the arch punches cleanly out of the slope face. */
+export const CAVE_THROAT_OUTWARD_EXT_M = 5.0;
+
+/** Maximum vertical pitch (radians) allowed for the entrance throat (~3.4 deg, walkable). */
+export const CAVE_THROAT_MAX_PITCH_RAD = 0.06;
+
+/** Lateral and end fade padding (meters) around the hillside arch throat near the surface. */
+export const CAVE_THROAT_FADE_PAD_M = 3.2;
+
+/** Distance (meters) over which cave rock blends smoothly to terrain colors near the mouth. */
+export const CAVE_MOUTH_ROCK_BLEND_M = 4.0;
+
+// --- Portal redesign: flat apron + recessed rock cut + flat-floor arch ---
+
+/** Flat apron length (meters) directly in front of the rock face cut. */
+export const CAVE_PORTAL_APRON_LEN_M = 8.0;
+
+/** Extra total width (meters) added to mouthWidth for the apron shelf (mouthWidth + 6 m). */
+export const CAVE_PORTAL_APRON_EXTRA_WIDTH_M = 6.0;
+
+/** Maximum ramp slope (degrees) blending apron edges into the natural hillside. */
+export const CAVE_PORTAL_RAMP_MAX_SLOPE_DEG = 30.0;
+
+/** Nominal lateral ramp blend width (meters) around apron edges. */
+export const CAVE_PORTAL_RAMP_LEN_M = 3.0;
+
+/** Desired rock-face height range (meters) behind the apron (cut stops once lintel covers arch). */
+export const CAVE_PORTAL_CUT_MIN_HEIGHT_M = 3.0;
+export const CAVE_PORTAL_CUT_MAX_HEIGHT_M = 6.0;
+
+/** Outer blend distance (meters) past the portal plan footprint where density returns strictly to heightfield. */
+export const CAVE_PORTAL_OUTER_BLEND_M = 7.0;
+
+/** Distance (meters) outside the apron front edge where K teleport places the player. */
+export const CAVE_PORTAL_TELEPORT_OUT_M = 15.0;
 
 /** Maximum CPU time (ms per frame) spent building queued 3D cave chunks. */
 export const CAVE_MESH_BUILD_BUDGET_MS = 2.0;

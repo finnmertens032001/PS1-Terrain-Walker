@@ -1,18 +1,33 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildEntrancePortal,
   buildSurfaceNetChunk,
   CAVE_CHUNK_CELLS,
   CAVE_CHUNK_SIZE_M,
-  CAVE_ENTRANCE_RING_FADE_M,
+  CAVE_COLLAR_EXTRA_M,
   CAVE_MESH_MAX_TRIANGLES,
+  CAVE_MOUTH_HEIGHT_MAX_M,
+  CAVE_MOUTH_HEIGHT_MIN_M,
+  CAVE_MOUTH_WIDTH_MAX_M,
+  CAVE_MOUTH_WIDTH_MIN_M,
+  CAVE_THROAT_FADE_PAD_M,
   CAVE_VOXEL_SIZE_M,
   CaveCarveField,
+  collectRemovedTrianglesForFootprintXZ,
+  computeRemovedBoundsForFootprint,
   entranceRingFade,
   generateCaveWorld,
+  getAllCaveEntrances,
+  getEntranceMouthFootprint,
   getEntrancesNearBounds,
+  getPortalFootprintXZ,
   isPointInCaveOpening,
+  resolveEntranceThroat,
   sampleSolidDensity,
   sampleSolidNormal,
+  triangleIntersectsCircleXZ,
+  triangleIntersectsFootprintXZ,
+  validatePortalWalkability,
 } from '../caves';
 import { createWorldOrigin, tileKey } from '../core/geo';
 import { computeWorldTileGrid } from '../worldBake/bakeWorld';
@@ -180,24 +195,29 @@ describe('caves meshing (Phase 2)', () => {
     expect(matched).toBeGreaterThanOrEqual(8);
   });
 
-  it('smoothly fades carve to 0 around surface openings while keeping deep tunnels full strength', () => {
+  it('smoothly fades carve along the oriented hillside throat slot while keeping deep tunnels full strength', () => {
     const world = makeHillWorld();
     const caves = generateCaveWorld(world);
-    const e = caves.systems[0].entrances[0];
-    const surfY = sampleWorldHeight(world, e.position.x, e.position.z, 1)!;
+    const e = caves.systems[0].entrances.find((ent) => ent.kind === 'hillside')!;
+    const th = resolveEntranceThroat(e);
+    const vx = -th.dirZ;
+    const vz = th.dirX;
+    const tx = th.start.x + th.dirX * 3.0;
+    const tz = th.start.z + th.dirZ * 3.0;
+    const surfY = sampleWorldHeight(world, tx, tz, 1)!;
 
-    // Inside mouth -> full carve (1)
-    expect(entranceRingFade([e], e.position.x, surfY - 1, e.position.z, surfY)).toBe(1);
-    // Mid fade ring -> strictly between 0 and 1
-    const midR = e.radius + 1.5 + CAVE_ENTRANCE_RING_FADE_M * 0.5;
-    const midFade = entranceRingFade([e], e.position.x + midR, surfY, e.position.z, surfY);
+    // Inside mouth throat slot -> full carve (1)
+    expect(entranceRingFade([e], tx, surfY - 1, tz, surfY)).toBe(1);
+    // Laterally midway across throat fade band -> strictly between 0 and 1
+    const midLat = th.halfWidth + 0.35 + CAVE_THROAT_FADE_PAD_M * 0.5;
+    const midFade = entranceRingFade([e], tx + vx * midLat, surfY, tz + vz * midLat, surfY);
     expect(midFade).toBeGreaterThan(0);
     expect(midFade).toBeLessThan(1);
-    // Outside fade ring at surface -> 0
-    const outR = e.radius + 1.5 + CAVE_ENTRANCE_RING_FADE_M + 2;
-    expect(entranceRingFade([e], e.position.x + outR, surfY, e.position.z, surfY)).toBe(0);
-    // Deep underground (depth >= 12 m) even outside ring -> full carve (1)
-    expect(entranceRingFade([e], e.position.x + outR, surfY - 20, e.position.z, surfY)).toBe(1);
+    // Laterally outside throat fade band at surface -> 0
+    const outLat = th.halfWidth + 0.35 + CAVE_THROAT_FADE_PAD_M + 2;
+    expect(entranceRingFade([e], tx + vx * outLat, surfY, tz + vz * outLat, surfY)).toBe(0);
+    // Deep underground (depth >= 12 m) even outside throat -> full carve (1)
+    expect(entranceRingFade([e], tx + vx * outLat, surfY - 20, tz + vz * outLat, surfY)).toBe(1);
 
     // Vegetation exclusion matches opening + margin
     expect(isPointInCaveOpening(caves, e.position.x, e.position.z, 6)).toBe(true);
@@ -267,7 +287,7 @@ describe('caves meshing (Phase 2)', () => {
     expect(totalTris).toBeLessThanOrEqual(CAVE_MESH_MAX_TRIANGLES);
   });
 
-  it('hollows deep tunnels and opens hillside entrance archways (never seals into shallow dents)', () => {
+  it('hollows entrance throats and seals solid rock behind doorways (Stage 2)', () => {
     const world = makeHillWorld();
     const caves = generateCaveWorld(world);
     const field = new CaveCarveField(caves);
@@ -275,18 +295,23 @@ describe('caves meshing (Phase 2)', () => {
     const main = sys.tubes[0];
     const heightAt = (wx: number, wz: number) => sampleWorldHeight(world, wx, wz, 1) ?? 0;
 
-    // 1. Deep interior points along main tunnel MUST be open air (solid < 0)
-    let deepOpen = 0;
-    for (let i = 3; i < main.points.length - 1; i++) {
+    // 1. Points along the short entrance throat MUST be open air (solid < 0)
+    expect(main.points.length).toBe(3);
+    for (let i = 0; i < main.points.length; i++) {
       const p = main.points[i];
       const ents = getEntrancesNearBounds(caves, p.x - 16, p.x + 16, p.z - 16, p.z + 16, 16);
-      const d = sampleSolidDensity(field, ents, heightAt, p.x, p.y, p.z);
-      expect(d).toBeLessThan(0);
-      deepOpen++;
+      expect(sampleSolidDensity(field, ents, heightAt, p.x, p.y, p.z)).toBeLessThan(0);
     }
-    expect(deepOpen).toBeGreaterThan(5);
 
-    // 2. Rock well outside a deep tunnel wall/system MUST remain solid (solid > 0)
+    // 2. Rock 12 m past the dark doorway MUST be solid (no deep world tunnel carved)
+    const doorEnt = sys.entrances[0];
+    const behindX = main.points[2].x + doorEnt.dir.x * 12;
+    const behindY = main.points[2].y;
+    const behindZ = main.points[2].z + doorEnt.dir.z * 12;
+    const behindEnts = getEntrancesNearBounds(caves, behindX - 16, behindX + 16, behindZ - 16, behindZ + 16, 16);
+    expect(sampleSolidDensity(field, behindEnts, heightAt, behindX, behindY, behindZ)).toBeGreaterThan(0);
+
+    // 3. Rock well outside a throat wall/system MUST remain solid (solid > 0)
     const mid = main.points[Math.floor(main.points.length / 2)];
     const midEnts = getEntrancesNearBounds(caves, mid.x - 20, mid.x + 20, mid.z - 20, mid.z + 20, 16);
     const rockCheck = [
@@ -326,9 +351,339 @@ describe('caves meshing (Phase 2)', () => {
     // 5. Marching along the hillside mouth inward stays open air (true archway)
     const ent = sys.entrances[0];
     const throatEnts = getEntrancesNearBounds(caves, ent.position.x - 24, ent.position.x + 24, ent.position.z - 24, ent.position.z + 24, 16);
-    for (let s = 0; s < 4; s++) {
+    for (let s = 0; s < main.points.length; s++) {
       const pt = main.points[s];
       expect(sampleSolidDensity(field, throatEnts, heightAt, pt.x, pt.y, pt.z)).toBeLessThan(0);
     }
+  });
+
+  it('detects exact XZ triangle-vs-OBB/region overlap including small footprints strictly inside a 16 m triangle', () => {
+    // Small oriented mouth OBB strictly inside (0,0)-(0,16)-(16,0), touching no corner or edge
+    const inv = Math.SQRT1_2;
+    expect(
+      triangleIntersectsFootprintXZ(0, 0, 0, 16, 16, 0, {
+        kind: 'obb',
+        cx: 9.5,
+        cz: 3.5,
+        ux: inv,
+        uz: inv,
+        halfLen: 1.0,
+        halfWidth: 0.6,
+      }),
+    ).toBe(true);
+    // Rotated 45° OBB crossing hypotenuse edge only (dist from (8.6,8.6) to x+z=16 is 0.85 m < halfWidth 1.2 m)
+    expect(
+      triangleIntersectsFootprintXZ(0, 0, 0, 16, 16, 0, {
+        kind: 'obb',
+        cx: 8.6,
+        cz: 8.6,
+        ux: inv,
+        uz: -inv,
+        halfLen: 3.0,
+        halfWidth: 1.2,
+      }),
+    ).toBe(true);
+    // Disjoint OBB outside triangle
+    expect(
+      triangleIntersectsFootprintXZ(0, 0, 0, 16, 16, 0, {
+        kind: 'obb',
+        cx: 13.0,
+        cz: 13.0,
+        ux: inv,
+        uz: inv,
+        halfLen: 2.0,
+        halfWidth: 1.5,
+      }),
+    ).toBe(false);
+    // Keep circle sanity checks
+    expect(triangleIntersectsCircleXZ(0, 0, 0, 16, 16, 0, 10.0, 3.5, 1.5)).toBe(true);
+    expect(triangleIntersectsCircleXZ(0, 0, 0, 16, 16, 0, 12.0, 12.0, 3.0)).toBe(false);
+  });
+
+  it('verifies ALL entrances: (a) 3 m outward open air, (b) 8 m inward inside void, (c) hole fully covered by cave chunks', () => {
+    const world = makeHillWorld();
+    const caves = generateCaveWorld(world);
+    const field = new CaveCarveField(caves);
+    const entrances = getAllCaveEntrances(caves);
+    const heightAt = (wx: number, wz: number) => sampleWorldHeight(world, wx, wz, 1) ?? 0;
+    const gridOriginX = world.worldBounds.minX;
+    const gridOriginZ = world.worldBounds.minZ;
+    const gridStepM = 16;
+    const cs = CAVE_CHUNK_SIZE_M;
+
+    let hillsideCount = 0;
+    let shaftCount = 0;
+    let minW = Infinity;
+    let maxW = 0;
+    let minH = Infinity;
+    let maxH = 0;
+    let outsideOpenOk = 0;
+    let insideVoidOk = 0;
+    let minTris = Infinity;
+    let maxTris = 0;
+    let totalTris = 0;
+    let uncovered = 0;
+    let maxHoleReachM = 0;
+    let maxCollarChunks = 0;
+    const insideFails: string[] = [];
+    const outsideFails: string[] = [];
+
+    for (const e of entrances) {
+      const fp = getEntranceMouthFootprint(e, heightAt);
+      const nearEnts = getEntrancesNearBounds(
+        caves,
+        e.position.x - 40,
+        e.position.x + 40,
+        e.position.z - 40,
+        e.position.z + 40,
+        24,
+      );
+
+      if (e.kind === 'hillside') {
+        hillsideCount++;
+        const th = resolveEntranceThroat(e);
+        // Horizontal unit direction pointing uphill
+        expect(Math.abs(e.dir.y)).toBeLessThan(1e-4);
+        expect(Math.hypot(e.dir.x, e.dir.z)).toBeCloseTo(1, 3);
+        const w = e.mouthWidthM ?? 0;
+        const h = e.mouthHeightM ?? 0;
+        expect(w).toBeGreaterThanOrEqual(CAVE_MOUTH_WIDTH_MIN_M - 0.01);
+        expect(w).toBeLessThanOrEqual(CAVE_MOUTH_WIDTH_MAX_M + 0.01);
+        expect(h).toBeGreaterThanOrEqual(CAVE_MOUTH_HEIGHT_MIN_M - 0.01);
+        expect(h).toBeLessThanOrEqual(CAVE_MOUTH_HEIGHT_MAX_M + 0.01);
+        if (w < minW) minW = w;
+        if (w > maxW) maxW = w;
+        if (h < minH) minH = h;
+        if (h > maxH) maxH = h;
+
+        // (a) 3 m outside the mouth face along outward direction (-dir) at mouth center height -> open air
+        const portal = buildEntrancePortal(e, heightAt)!;
+        const outX = portal.originX + portal.dirX * (portal.mouthFaceS - 3.0);
+        const outZ = portal.originZ + portal.dirZ * (portal.mouthFaceS - 3.0);
+        const outY = portal.floorY + th.halfHeight;
+        const dOut = sampleSolidDensity(field, nearEnts, heightAt, outX, outY, outZ, [portal]);
+        if (dOut < 0) outsideOpenOk++;
+        else outsideFails.push(`#${e.id}: dOut=${dOut.toFixed(2)}`);
+
+        // (b) 8 m inside the mouth face along inward direction (+dir) at arch center height -> inside void
+        const inX = portal.originX + portal.dirX * (portal.mouthFaceS + 8.0);
+        const inZ = portal.originZ + portal.dirZ * (portal.mouthFaceS + 8.0);
+        const inY = portal.floorY + 8.0 * portal.floorSlope + th.halfHeight;
+        const dIn = sampleSolidDensity(field, nearEnts, heightAt, inX, inY, inZ, [portal]);
+        if (dIn < 0) insideVoidOk++;
+        else insideFails.push(`#${e.id}: dIn=${dIn.toFixed(2)} h=${h.toFixed(2)}`);
+      } else {
+        shaftCount++;
+        // (a) 3 m above shaft mouth -> open air
+        const dOut = sampleSolidDensity(field, nearEnts, heightAt, e.position.x, e.position.y + 3.0, e.position.z);
+        if (dOut < 0) outsideOpenOk++;
+        else outsideFails.push(`shaft#${e.id}: dOut=${dOut.toFixed(2)}`);
+        // (b) 8 m down shaft -> inside void
+        const dIn = sampleSolidDensity(field, nearEnts, heightAt, e.position.x, e.position.y - 8.0, e.position.z);
+        if (dIn < 0) insideVoidOk++;
+        else insideFails.push(`shaft#${e.id}: dIn=${dIn.toFixed(2)}`);
+      }
+
+      // (c) Terrain hole triangles fully covered by built cave chunks
+      const removed = collectRemovedTrianglesForFootprintXZ(fp, gridOriginX, gridOriginZ, gridStepM);
+      expect(removed.length).toBeGreaterThanOrEqual(1);
+      if (removed.length < minTris) minTris = removed.length;
+      if (removed.length > maxTris) maxTris = removed.length;
+      totalTris += removed.length;
+
+      const hb = computeRemovedBoundsForFootprint(fp, gridOriginX, gridOriginZ, gridStepM);
+      for (const t of removed) {
+        for (let k = 0; k < 6; k += 2) {
+          const d = Math.hypot(t[k] - e.position.x, t[k + 1] - e.position.z);
+          if (d > maxHoleReachM) maxHoleReachM = d;
+        }
+      }
+
+      const cMinX = hb.minX - CAVE_COLLAR_EXTRA_M;
+      const cMaxX = hb.maxX + CAVE_COLLAR_EXTRA_M;
+      const cMinZ = hb.minZ - CAVE_COLLAR_EXTRA_M;
+      const cMaxZ = hb.maxZ + CAVE_COLLAR_EXTRA_M;
+      let minSurfY = Infinity;
+      let maxSurfY = -Infinity;
+      for (let sz = 0; sz <= 2; sz++) {
+        const wz = cMinZ + (cMaxZ - cMinZ) * (sz * 0.5);
+        for (let sx = 0; sx <= 2; sx++) {
+          const wx = cMinX + (cMaxX - cMinX) * (sx * 0.5);
+          const y = heightAt(wx, wz);
+          if (y < minSurfY) minSurfY = y;
+          if (y > maxSurfY) maxSurfY = y;
+        }
+      }
+      const x0 = Math.floor(cMinX / cs);
+      const x1 = Math.floor(cMaxX / cs);
+      const y0 = Math.floor((minSurfY - 8) / cs);
+      const y1 = Math.floor((maxSurfY + 8) / cs);
+      const z0 = Math.floor(cMinZ / cs);
+      const z1 = Math.floor(cMaxZ / cs);
+      const chunkCount = (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1);
+      if (chunkCount > maxCollarChunks) maxCollarChunks = chunkCount;
+
+      if (
+        hb.minX < x0 * cs ||
+        hb.maxX > (x1 + 1) * cs ||
+        hb.minZ < z0 * cs ||
+        hb.maxZ > (z1 + 1) * cs
+      ) {
+        uncovered++;
+      }
+    }
+
+    console.log(
+      `[CAVES Phase 2 Bugfix 2 Check] total=${entrances.length} (hillside=${hillsideCount} shaft=${shaftCount}) | mouthW=${minW.toFixed(1)}-${maxW.toFixed(1)}m mouthH=${minH.toFixed(1)}-${maxH.toFixed(1)}m | (a) 3m_out_air=${outsideOpenOk}/${entrances.length} | (b) 8m_in_void=${insideVoidOk}/${entrances.length} | (c) removedTris min/avg/max=${minTris}/${(totalTris / Math.max(1, entrances.length)).toFixed(1)}/${maxTris} maxHoleReach=${maxHoleReachM.toFixed(1)}m uncovered=${uncovered} maxCollarChunks=${maxCollarChunks}`,
+    );
+    if (outsideFails.length) console.log('  outsideFails:', outsideFails.slice(0, 8));
+    if (insideFails.length) console.log('  insideFails:', insideFails.slice(0, 8));
+
+    expect(entrances.length).toBeGreaterThan(0);
+    expect(outsideOpenOk).toBe(entrances.length);
+    expect(insideVoidOk).toBe(entrances.length);
+    expect(uncovered).toBe(0);
+  });
+
+  it('passes pure centerline walkability for ALL hillside portals using full density field', () => {
+    const world = makeHillWorld();
+    const caves = generateCaveWorld(world);
+    const field = new CaveCarveField(caves);
+    const entrances = getAllCaveEntrances(caves).filter((e) => e.kind === 'hillside');
+    const heightAt = (wx: number, wz: number) => sampleWorldHeight(world, wx, wz, 1) ?? 0;
+
+    let passed = 0;
+    let worstStepDelta = 0;
+    let worstSlopeDeg = 0;
+    let minClearance = Infinity;
+    const fails: string[] = [];
+
+    for (const e of entrances) {
+      const portal = buildEntrancePortal(e, heightAt)!;
+      const nearEnts = getEntrancesNearBounds(
+        caves,
+        portal.originX - 50,
+        portal.originX + 50,
+        portal.originZ - 50,
+        portal.originZ + 50,
+        30,
+      );
+      const nearPortals = nearEnts
+        .map((ne) => buildEntrancePortal(ne, heightAt))
+        .filter((p): p is NonNullable<typeof p> => p !== null);
+
+      const report = validatePortalWalkability(
+        portal,
+        (x, y, z) => sampleSolidDensity(field, nearEnts, heightAt, x, y, z, nearPortals),
+        heightAt,
+      );
+      if (report.maxStepDeltaM > worstStepDelta) worstStepDelta = report.maxStepDeltaM;
+      if (report.maxSlopeDeg > worstSlopeDeg) worstSlopeDeg = report.maxSlopeDeg;
+      if (report.minHeadClearanceM < minClearance) minClearance = report.minHeadClearanceM;
+      if (report.ok) passed++;
+      else fails.push(`#${e.id}: ${report.reason}`);
+    }
+
+    // Verify mouth arch walls have irregular natural rock asymmetry (not flat geometric planes)
+    const sampleP = buildEntrancePortal(entrances[0], heightAt)!;
+    const midS = sampleP.mouthFaceS + 5.0;
+    const midY = sampleP.floorY + 1.5;
+    const rX = -sampleP.dirZ;
+    const rZ = sampleP.dirX;
+    const dLeft = sampleSolidDensity(
+      field,
+      [entrances[0]],
+      heightAt,
+      sampleP.originX + sampleP.dirX * midS - rX * (sampleP.halfWidth - 0.15),
+      midY,
+      sampleP.originZ + sampleP.dirZ * midS - rZ * (sampleP.halfWidth - 0.15),
+      [sampleP],
+    );
+    const dRight = sampleSolidDensity(
+      field,
+      [entrances[0]],
+      heightAt,
+      sampleP.originX + sampleP.dirX * midS + rX * (sampleP.halfWidth - 0.15),
+      midY,
+      sampleP.originZ + sampleP.dirZ * midS + rZ * (sampleP.halfWidth - 0.15),
+      [sampleP],
+    );
+    expect(Math.abs(dLeft - dRight)).toBeGreaterThan(0.02);
+
+    console.log(
+      `[CAVES Walkability Test] hillside=${entrances.length} | pass=${passed}/${entrances.length} (${((passed / Math.max(1, entrances.length)) * 100).toFixed(1)}%) | maxStepDelta=${worstStepDelta.toFixed(3)}m | maxSlope=${worstSlopeDeg.toFixed(1)}deg | minHeadClearance=${minClearance.toFixed(2)}m`,
+    );
+    if (fails.length) console.log('  walkFails:', fails.slice(0, 8));
+
+    expect(entrances.length).toBeGreaterThan(0);
+    expect(passed).toBe(entrances.length);
+  });
+
+  it('matches exact heightfield density and normals 12 m beyond every portal footprint (seam test)', () => {
+    const world = makeHillWorld();
+    const caves = generateCaveWorld(world);
+    const field = new CaveCarveField(caves);
+    const entrances = getAllCaveEntrances(caves).filter((e) => e.kind === 'hillside');
+    const heightAt = (wx: number, wz: number) => sampleWorldHeight(world, wx, wz, 1) ?? 0;
+
+    let checked = 0;
+    let maxDensityDiff = 0;
+    let maxNormalAngleDeg = 0;
+
+    for (const e of entrances) {
+      const portal = buildEntrancePortal(e, heightAt)!;
+      const fp = getPortalFootprintXZ(portal);
+      const vx = -portal.dirZ;
+      const vz = portal.dirX;
+      // 3 probe points strictly 12 m outside the apron+cut plan footprint (front + both sides)
+      const probes: Array<[number, number]> = [
+        [portal.originX - portal.dirX * 12.0, portal.originZ - portal.dirZ * 12.0],
+        [
+          fp.cx - vx * (fp.halfWidth + 12.0),
+          fp.cz - vz * (fp.halfWidth + 12.0),
+        ],
+        [
+          fp.cx + vx * (fp.halfWidth + 12.0),
+          fp.cz + vz * (fp.halfWidth + 12.0),
+        ],
+      ];
+
+      for (const [px, pz] of probes) {
+        const py = heightAt(px, pz);
+        // Skip only if a different nearby underground cave tube intersects this probe
+        if (field.caveSignedDistance(px, py, pz, 16) < 16) continue;
+        const nearEnts = getEntrancesNearBounds(caves, px - 24, px + 24, pz - 24, pz + 24, 16);
+        const nearPortals = nearEnts
+          .map((ne) => buildEntrancePortal(ne, heightAt))
+          .filter((p): p is NonNullable<typeof p> => p !== null);
+
+        const d = sampleSolidDensity(field, nearEnts, heightAt, px, py, pz, nearPortals);
+        const diff = Math.abs(d - 0); // heightAt(px,pz) - py === 0
+        if (diff > maxDensityDiff) maxDensityDiff = diff;
+
+        const [snx, sny, snz] = sampleSolidNormal(
+          field,
+          nearEnts,
+          heightAt,
+          px,
+          py,
+          pz,
+          1.6,
+          nearPortals,
+        );
+        const tn = sampleWorldNormal(world, px, pz, 1, 1.6);
+        const dot = Math.max(-1, Math.min(1, snx * tn.nx + sny * tn.ny + snz * tn.nz));
+        const angleDeg = (Math.acos(dot) * 180) / Math.PI;
+        if (angleDeg > maxNormalAngleDeg) maxNormalAngleDeg = angleDeg;
+        checked++;
+      }
+    }
+
+    console.log(
+      `[CAVES Seam Test 12m] checked=${checked} probes | maxDensityDiff=${maxDensityDiff.toFixed(4)}m (<0.05m) | maxNormalAngle=${maxNormalAngleDeg.toFixed(2)}deg (<10deg)`,
+    );
+    expect(checked).toBeGreaterThan(20);
+    expect(maxDensityDiff).toBeLessThan(0.05);
+    expect(maxNormalAngleDeg).toBeLessThan(10.0);
   });
 });

@@ -7,6 +7,11 @@
  */
 
 import type { AppConfig } from '../config';
+import {
+  shouldUseCavePhysics,
+  stepPlayerInCaves,
+  type CaveCollisionQuery,
+} from '../caves/cavePhysics';
 import { clamp, degToRad, lerp } from '../core/math';
 import type { HeightSampler } from '../terrain/heightSampler';
 import type { PlayerControls } from './controls';
@@ -30,6 +35,8 @@ export interface PlayerState {
   grounded: boolean;
   waitingForTerrain: boolean;
   slopeDeg: number;
+  inCave?: boolean;
+  caveDepthM?: number;
   bobPhase?: number;
   bobOffsetY?: number;
   stepEvent?: boolean;
@@ -50,6 +57,7 @@ export function stepPlayer(
   dtRaw: number,
   flatGroundY?: number,
   forestEnv?: ForestCollisionEnv,
+  caveEnv?: CaveCollisionQuery,
 ): void {
   const dt = clamp(dtRaw, 0, 0.05);
   const inp = controls.input;
@@ -67,7 +75,17 @@ export function stepPlayer(
     state.y = groundHere + cfg.PLAYER_EYE_HEIGHT_M;
     state.vy = 0;
     state.grounded = true;
+    state.inCave = false;
+    state.caveDepthM = 0;
   }
+
+  // Delegate to exact 3D density physics whenever near a cave portal or underground
+  if (flatGroundY === undefined && caveEnv && shouldUseCavePhysics(state, cfg, caveEnv)) {
+    stepPlayerInCaves(state, inp, controls.yaw, controls.flyMode, cfg, caveEnv, dt);
+    return;
+  }
+  state.inCave = false;
+  state.caveDepthM = 0;
 
   const fwdX = -Math.sin(controls.yaw);
   const fwdZ = -Math.cos(controls.yaw);

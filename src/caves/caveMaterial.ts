@@ -110,19 +110,21 @@ export function createCaveMaterial(
           vec3 rockZ = texture2D(uCliffMap, vCaveWorldPos.xy * rockScale).rgb;
           vec3 rockCol = rockX * wTri.x + rockY * wTri.y + rockZ * wTri.z;
 
-          // Blend smoothly from terrain surface (grass/dirt) -> rock by slope & depth
+          // Steep rock cut face & arch walls show triplanar rock immediately;
+          // flat apron top keeps satellite terrain color and blends to rock over ~4 m
           float slope = 1.0 - clamp(vCaveWorldNormal.y, 0.0, 1.0);
-          float slopeMask = smoothstep(0.16, 0.42, slope);
-          float depthMask = smoothstep(0.6, 4.8, vCaveDepth);
-          float rockBlend = clamp(max(slopeMask, depthMask), 0.0, 1.0);
+          float mouthT = smoothstep(0.0, 4.0, vCaveDepth);
+          float steepCutMask = smoothstep(0.18, 0.48, slope);
+          float rockBlend = clamp(max(steepCutMask, mouthT * 0.94), 0.0, 1.0);
 
-          // Slightly cooler/darker stone tint deeper underground (full darkness comes in Phase 4)
-          float deepDim = mix(1.0, 0.62, smoothstep(4.0, 26.0, vCaveDepth));
-          rockCol *= mix(vec3(1.0), vec3(0.76, 0.78, 0.84), depthMask * 0.55) * deepDim;
+          // Deeper stone gets cooler/darker for strong natural cave-mouth shadow contrast
+          float deepDim = mix(1.0, 0.14, smoothstep(2.0, 16.0, vCaveDepth));
+          rockCol *= mix(vec3(1.0), vec3(0.72, 0.78, 0.88), mouthT * 0.65) * deepDim;
 
-          // Preserve subtle local satellite tint near mouth so transition has no hard line
-          rockCol *= mix(vec3(1.0), surfCol * 1.4 + vec3(0.22), (1.0 - depthMask) * 0.25);
-          sampledDiffuseColor.rgb = mix(surfCol, rockCol, rockBlend);
+          // Keep crisp rock texture on steep walls while blending flat apron/mouth smoothly over 4 m
+          vec3 mouthRockCol = mix(surfCol * 0.92, rockCol, max(steepCutMask * 0.92, smoothstep(0.25, 4.0, vCaveDepth)));
+          float depthMask = mouthT;
+          sampledDiffuseColor.rgb = mix(surfCol, mouthRockCol, rockBlend);
 
           // Cloud shadow only on surface-exposed collar
           if (uCloudShadowsOn > 0.5 && depthMask < 0.99) {

@@ -22,7 +22,7 @@ import type {
 import type { CaveWorldData } from '../caves/types';
 import type { GroundBiomeId } from '../textures/groundData';
 
-export const WORLD_BAKE_VERSION = 2;
+export const WORLD_BAKE_VERSION = 3;
 export const WORLD_ZOOM = 13;
 export const WORLD_GRID_SIZE = 5;
 

@@ -8,8 +8,17 @@ import { clamp } from '../core/math';
 import {
   CAVE_ENTRANCE_RING_FADE_M,
   CAVE_OVERLAP_MARGIN_M,
+  CAVE_PORTAL_OUTER_BLEND_M,
+  CAVE_THROAT_FADE_PAD_M,
 } from './constants';
 import type { CaveCarveField } from './carveField';
+import { resolveEntranceThroat } from './holeGeometry';
+import {
+  buildEntrancePortal,
+  isPointInPortalFootprint,
+  samplePortalSolid,
+  type PortalSpec,
+} from './portal';
 import type { CaveEntrance, CaveWorldData } from './types';
 
 function smoothstep(edge0: number, edge1: number, x: number): number {
@@ -58,11 +67,17 @@ export function isPointInCaveOpening(
   wx: number,
   wz: number,
   marginM = 0,
+  portals?: ReadonlyArray<PortalSpec>,
 ): boolean {
+  if (portals) {
+    for (let i = 0; i < portals.length; i++) {
+      if (isPointInPortalFootprint(portals[i], wx, wz, marginM)) return true;
+    }
+  }
   for (let i = 0; i < caves.systems.length; i++) {
     const sys = caves.systems[i];
     const sb = sys.bounds;
-    const p = marginM + 6;
+    const p = marginM + 20;
     if (wx < sb.minX - p || wx > sb.maxX + p || wz < sb.minZ - p || wz > sb.maxZ + p) continue;
     for (let j = 0; j < sys.entrances.length; j++) {
       const e = sys.entrances[j];
@@ -98,9 +113,13 @@ export function isPointInOpeningHole(
 }
 
 /**
- * Smooth entrance-ring falloff multiplier applied ONLY near the ground surface
- * (depth < 12 m) so `carve` fades cleanly to 0 across the terrain seam ring while
- * keeping deep underground tunnels 100% untouched.
+ * Smooth entrance fade multiplier applied ONLY near the ground surface
+ * (depth < 12 m) so `carve` fades cleanly to 0 around the entrance throat slot
+ * while keeping deep underground tunnels 100% untouched.
+ *
+ * Hillside entrances fade by distance to the horizontal throat segment (creating
+ * an elongated arch opening cut into the slope face rather than a circular bowl).
+ * Vertical shafts retain a circular sinkhole fade.
  */
 export function entranceRingFade(
   entrances: ReadonlyArray<CaveEntrance>,
@@ -113,26 +132,46 @@ export function entranceRingFade(
   // Deeper underground, never attenuate tunnel carve
   if (depth >= 12 || entrances.length === 0) return 1.0;
 
-  // Check strongest influence among nearby openings
   let best = 0;
   for (let i = 0; i < entrances.length; i++) {
     const e = entrances[i];
-    const dx = x - e.position.x;
-    const dz = z - e.position.z;
-    const dist = Math.sqrt(dx * dx + dz * dz);
-    const inner = e.radius + 2.5;
-    const outer = inner + CAVE_ENTRANCE_RING_FADE_M;
-    if (dist <= inner) {
+    if (e.kind === 'shaft') {
+      const dx = x - e.position.x;
+      const dz = z - e.position.z;
+      const dist = Math.sqrt(dx * dx + dz * dz);
+      const inner = e.radius + 0.5;
+      const outer = inner + CAVE_ENTRANCE_RING_FADE_M;
+      if (dist <= inner) {
+        best = 1.0;
+        break;
+      }
+      if (dist < outer) {
+        const f = 1.0 - smoothstep(inner, outer, dist);
+        if (f > best) best = f;
+      }
+      continue;
+    }
+
+    // Hillside entrance: distance to the oriented horizontal arch throat slot
+    const th = resolveEntranceThroat(e);
+    const rx = x - th.start.x;
+    const rz = z - th.start.z;
+    const s = rx * th.dirX + rz * th.dirZ;
+    const lat = Math.abs(rx * -th.dirZ + rz * th.dirX);
+    const ds = s < 0 ? -s : s > th.length ? s - th.length : 0;
+    const dl = Math.max(0, lat - (th.halfWidth + 0.35));
+    const dSlot = Math.hypot(ds, dl);
+    if (dSlot <= 0) {
       best = 1.0;
       break;
     }
-    if (dist < outer) {
-      const f = 1.0 - smoothstep(inner, outer, dist);
+    if (dSlot < CAVE_THROAT_FADE_PAD_M) {
+      const f = 1.0 - smoothstep(0, CAVE_THROAT_FADE_PAD_M, dSlot);
       if (f > best) best = f;
     }
   }
 
-  // Blend smoothly from surface-gated ring fade (at depth=0) to full carve (depth>=12)
+  // Blend smoothly from surface-gated throat fade (at depth=0) to full carve (depth>=12)
   const depthBlend = smoothstep(5.0, 12.0, depth);
   return best + (1.0 - best) * depthBlend;
 }
@@ -156,13 +195,29 @@ export function sampleEffectiveCarve(
 
 const MAX_CAVE_SDF_M = 16.0;
 
+function resolvePortals(
+  nearbyEntrances: ReadonlyArray<CaveEntrance>,
+  heightAt: (wx: number, wz: number) => number,
+  portals?: ReadonlyArray<PortalSpec>,
+): ReadonlyArray<PortalSpec> {
+  if (portals !== undefined) return portals;
+  const out: PortalSpec[] = [];
+  for (let i = 0; i < nearbyEntrances.length; i++) {
+    const p = buildEntrancePortal(nearbyEntrances[i], heightAt);
+    if (p) out.push(p);
+  }
+  return out;
+}
+
 /**
- * Continuous 3D solid density field using true CSG subtraction:
- *   terrainSolid = surfaceHeight(x, z) - y
- *   solid(x, y, z) = min(terrainSolid, effectiveCaveSdf(x, y, z))
+ * Continuous 3D solid density field combining:
+ *   1. Exact heightfield: `terrainSolid = surfaceHeight(x, z) - y`
+ *   2. Interior worm tunnels / chambers / shafts via smooth-min SDF
+ *   3. Hillside entrance portals (flat apron shelf + steep rock cut + flat-floor arch)
+ *
  * Positive = solid rock/ground, negative = open air or hollow cave void.
- * Outside every cave (or outside the surface entrance collar), equals the
- * exact heightfield `surfaceHeight(x, z) - y`.
+ * Outside every cave and outside CAVE_PORTAL_OUTER_BLEND_M of every portal,
+ * equals the exact heightfield `surfaceHeight(x, z) - y`.
  */
 export function sampleSolidDensity(
   field: CaveCarveField,
@@ -171,21 +226,55 @@ export function sampleSolidDensity(
   x: number,
   y: number,
   z: number,
+  portals?: ReadonlyArray<PortalSpec>,
 ): number {
   const surfY = heightAt(x, z);
   const terrainSolid = surfY - y;
-  const rawSdf = field.caveSignedDistance(x, y, z, MAX_CAVE_SDF_M);
-  if (rawSdf >= MAX_CAVE_SDF_M) return terrainSolid;
-  const fade = entranceRingFade(nearbyEntrances, x, y, z, surfY);
-  // Outside the entrance collar near the surface, push caveSdf into solid rock
-  const caveSdf = rawSdf + (1.0 - fade) * MAX_CAVE_SDF_M;
-  return terrainSolid < caveSdf ? terrainSolid : caveSdf;
+  const activePortals = resolvePortals(nearbyEntrances, heightAt, portals);
+
+  // Smoothly suppress interior worm-tunnel carving over hillside aprons so floor stays flat
+  // without creating a hard density discontinuity at the mouth line (s = mouthFaceS + 2.0).
+  let apronCarveWeight = 1.0;
+  if (surfY - y < 12.0 && activePortals.length > 0) {
+    for (let i = 0; i < activePortals.length; i++) {
+      const p = activePortals[i];
+      const rx = x - p.originX;
+      const rz = z - p.originZ;
+      const s = rx * p.dirX + rz * p.dirZ;
+      if (s > -CAVE_PORTAL_OUTER_BLEND_M && s < p.mouthFaceS + 5.0) {
+        const u = Math.abs(rx * -p.dirZ + rz * p.dirX);
+        const uMax = p.apronHalfWidth + CAVE_PORTAL_OUTER_BLEND_M;
+        if (u < uMax) {
+          const sAllow = smoothstep(p.mouthFaceS + 0.5, p.mouthFaceS + 5.0, s);
+          const uAllow = smoothstep(p.apronHalfWidth, uMax, u);
+          const dAllow = smoothstep(6.0, 12.0, surfY - y);
+          const allow = Math.max(sAllow, Math.max(uAllow, dAllow));
+          if (allow < apronCarveWeight) apronCarveWeight = allow;
+        }
+      }
+    }
+  }
+
+  let solid = terrainSolid;
+  if (apronCarveWeight > 0.001) {
+    const rawSdf = field.caveSignedDistance(x, y, z, MAX_CAVE_SDF_M);
+    if (rawSdf < MAX_CAVE_SDF_M) {
+      const fade = entranceRingFade(nearbyEntrances, x, y, z, surfY) * apronCarveWeight;
+      const caveSdf = rawSdf + (1.0 - fade) * MAX_CAVE_SDF_M;
+      solid = terrainSolid < caveSdf ? terrainSolid : caveSdf;
+    }
+  }
+
+  for (let i = 0; i < activePortals.length; i++) {
+    solid = samplePortalSolid(activePortals[i], solid, x, y, z);
+  }
+  return solid;
 }
 
 /**
  * Smooth unit normal pointing from solid -> air/void (`normalize(-grad(solid))`).
- * Where carve == 0, equals the exact heightfield surface normal so lighting is
- * continuous across the cave/terrain seam.
+ * Where carve == 0 and outside portal blends, equals the exact heightfield surface
+ * normal so lighting is continuous across the cave/terrain seam.
  */
 export function sampleSolidNormal(
   field: CaveCarveField,
@@ -195,16 +284,18 @@ export function sampleSolidNormal(
   y: number,
   z: number,
   eps = 1.6,
+  portals?: ReadonlyArray<PortalSpec>,
 ): [number, number, number] {
+  const activePortals = resolvePortals(nearbyEntrances, heightAt, portals);
   const dx =
-    sampleSolidDensity(field, nearbyEntrances, heightAt, x + eps, y, z) -
-    sampleSolidDensity(field, nearbyEntrances, heightAt, x - eps, y, z);
+    sampleSolidDensity(field, nearbyEntrances, heightAt, x + eps, y, z, activePortals) -
+    sampleSolidDensity(field, nearbyEntrances, heightAt, x - eps, y, z, activePortals);
   const dy =
-    sampleSolidDensity(field, nearbyEntrances, heightAt, x, y + eps, z) -
-    sampleSolidDensity(field, nearbyEntrances, heightAt, x, y - eps, z);
+    sampleSolidDensity(field, nearbyEntrances, heightAt, x, y + eps, z, activePortals) -
+    sampleSolidDensity(field, nearbyEntrances, heightAt, x, y - eps, z, activePortals);
   const dz =
-    sampleSolidDensity(field, nearbyEntrances, heightAt, x, y, z + eps) -
-    sampleSolidDensity(field, nearbyEntrances, heightAt, x, y, z - eps);
+    sampleSolidDensity(field, nearbyEntrances, heightAt, x, y, z + eps, activePortals) -
+    sampleSolidDensity(field, nearbyEntrances, heightAt, x, y, z - eps, activePortals);
   const nx = -dx;
   const ny = -dy;
   const nz = -dz;
